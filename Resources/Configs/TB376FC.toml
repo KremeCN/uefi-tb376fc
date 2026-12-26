@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Lenovo Xiaoxin Pad Pro 13 (TB376FC / Qualcomm SM8735P) UEFI firmware metadata
+
+[platform]
+vendor = "Lenovo"
+device = "tb376fc"
+model = "TB376FC"
+soc = "SM8735P"
+dsc = "Platforms/Lenovo/TB376FCPkg/TB376FC.dsc"
+fdf = "Platforms/Lenovo/TB376FCPkg/TB376FC.fdf"
+
+[uefi_fd]
+name = "TB376FC_MINIMAL_DXE.fd"
+sec_name = "TB376FCMinimalSec.efi"
+size = 0x00500000
+high_dram_window_base = 0x8c0000000
+high_dram_window_size = 0x120000000
+
+[boot_image]
+header_version = 4
+pagesize = 4096
+kernel_compression = "none"
+append_dtb = false

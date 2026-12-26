@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = TB376FCPsciResetDxe
+  FILE_GUID                      = 067F391A-82E5-4CB6-A972-376FC0010033
+  MODULE_TYPE                    = DXE_RUNTIME_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = PsciResetDxeEntry
+
+[Sources]
+  PsciResetDxe.c
+
+[Sources.AARCH64]
+  PsciSmc.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Platforms/Lenovo/TB376FCPkg/TB376FCPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  BaseLib
+
+[Protocols]
+  gEfiResetArchProtocolGuid                       ## PRODUCES
+
+[BuildOptions]
+  GCC:*_*_AARCH64_CC_FLAGS = -Wall -Werror -mgeneral-regs-only -fno-merge-all-constants
+
+[Depex]
+  TRUE

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  DEC_SPECIFICATION = 0x0001001B
+  PACKAGE_NAME = TB376FCPkg
+  PACKAGE_GUID = A185376F-6F90-4EE8-BB42-71928CFEC831
+  PACKAGE_VERSION = 0.1
+
+[Protocols]
+  gTb376fcOfflineResultProtocolGuid = { 0x067f391a, 0x82e5, 0x4cb6, { 0xa9, 0x72, 0x37, 0x6f, 0xc0, 0x01, 0x00, 0x02 } }
+  gTb376fcRamServiceResultProtocolGuid = { 0x513a49f2, 0x6d81, 0x4b3c, { 0x9a, 0x74, 0xd2, 0x38, 0x67, 0xc1, 0x05, 0xbe } }

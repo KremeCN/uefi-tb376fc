@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = TB376FCOfflineLauncher
+  FILE_GUID = 067F391A-82E5-4CB6-A972-376FC0010003
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = OfflineLauncherEntry
+[Sources]
+  OfflineLauncher.c
+  OfflineAppPolicy.c
+  OfflineApp.h
+[Packages]
+  MdePkg/MdePkg.dec
+  Platforms/Lenovo/TB376FCPkg/TB376FCPkg.dec
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  BaseMemoryLib
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiFirmwareVolume2ProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiSecurityArchProtocolGuid
+  gEfiRuntimeArchProtocolGuid
+  gEfiVariableArchProtocolGuid
+  gEfiVariableWriteArchProtocolGuid
+  gTb376fcRamServiceResultProtocolGuid
+[Depex]
+  gEfiSecurityArchProtocolGuid AND gEfiRuntimeArchProtocolGuid AND
+  gEfiVariableArchProtocolGuid AND gEfiVariableWriteArchProtocolGuid AND
+  gTb376fcRamServiceResultProtocolGuid

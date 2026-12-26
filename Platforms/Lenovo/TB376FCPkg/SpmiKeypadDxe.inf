@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = TB376FCSpmiKeypadDxe
+  FILE_GUID                      = 067F391A-82E5-4CB6-A972-376FC0010031
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = SpmiKeypadDxeEntry
+
+[Sources]
+  SpmiKeypadDxe.c
+  SpmiKeypadDxe.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Platforms/Lenovo/TB376FCPkg/TB376FCPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  BaseLib
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiSimpleTextInProtocolGuid
+
+[Depex]
+  gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid

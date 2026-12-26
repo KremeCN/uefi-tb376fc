@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = RamWitness
+  FILE_GUID = 927E930A-10D0-4C14-B12F-BE57D312A167
+  MODULE_TYPE = DXE_DRIVER
+  ENTRY_POINT = RamWitnessEntry
+[Sources]
+  RamWitness.c
+  RamServiceResult.h
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  BaseMemoryLib
+[Protocols]
+  gEfiSecurityArchProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiRuntimeArchProtocolGuid
+  gEfiVariableArchProtocolGuid
+  gEfiVariableWriteArchProtocolGuid
+[Depex]
+  TRUE

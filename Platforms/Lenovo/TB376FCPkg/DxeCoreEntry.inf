@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = TB376FCDxeCoreEntry
+  FILE_GUID = 067F391A-82E5-4CB6-A972-376FC0010065
+  MODULE_TYPE = DXE_CORE
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS = DxeCoreEntryPoint|DXE_CORE
+
+[Sources]
+  DxeCoreEntry.c
+  OfflineAppPolicy.c
+  OfflineApp.h
+  SafeDisplay.h
+  BootMarker.h
+  SpmiKeypadDxe.h
+  HighDramWindowDxe.h
+  TrailingPayloadDiskDxe.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  UniXNUPkg/UniXNUPkg.dec
+  Platforms/Lenovo/TB376FCPkg/TB376FCPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CpuExceptionHandlerLib
+  HobLib
+  StackCheckLib
+  UefiBootServicesTableLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiCpuArchProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiFirmwareVolume2ProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gHardwareInterruptProtocolGuid
+  gEfiMetronomeArchProtocolGuid
+  gEfiResetArchProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiSimpleTextOutProtocolGuid
+  gEfiTimerArchProtocolGuid
+  gUniXNULoaderProtocolGuid
+  gUniXNUMenuPluginProtocolGuid
+  gEfiWatchdogTimerArchProtocolGuid

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = TB376FCOfflineApp
+  FILE_GUID = 067F391A-82E5-4CB6-A972-376FC0010001
+  MODULE_TYPE = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT = OfflineAppEntry
+[Sources]
+  OfflineApp.c
+  OfflineAppPolicy.c
+  OfflineApp.h
+[Packages]
+  MdePkg/MdePkg.dec
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  BaseMemoryLib
+[Protocols]
+  gEfiLoadedImageProtocolGuid

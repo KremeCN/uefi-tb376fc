@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x0001001B
+  BASE_NAME = TB376FCMinimalSec
+  FILE_GUID = 9EB440E1-59B8-4638-B3EE-8575E5422E1B
+  MODULE_TYPE = SEC
+  VERSION_STRING = 0.1
+
+[Sources.AARCH64]
+  MinimalSecEntry.S
+  GopCpuSec.c
+  MinimalDxeLayout.c
+  SafeDisplay.h
+  BootMarker.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  ArmPkg/ArmPkg.dec
+  UefiCpuPkg/UefiCpuPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  ArmMmuLib
+  BaseLib
+  BaseMemoryLib
+  HobLib
+  MemoryAllocationLib
+  PrePiHobListPointerLib
+  PrePiLib
+  StackCheckLib
