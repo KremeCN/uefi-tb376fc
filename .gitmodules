@@ -1,0 +1,4 @@
+[submodule "Mu_Basecore"]
+	path = Mu_Basecore
+	url = https://github.com/microsoft/mu_basecore.git
+	branch = release/202608
