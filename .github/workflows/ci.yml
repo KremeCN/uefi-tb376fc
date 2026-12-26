@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: Host CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests-and-hygiene:
+    name: Host ASan+UBSan Tests & Hygiene Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install host toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            patch \
+            python3
+
+      - name: Run repository hygiene gate
+        run: python3 -B tools/check_hygiene.py
+
+      - name: Run unified host verification suite (ASan+UBSan, patch dry-run, SEC contract)
+        run: python3 -B tools/test.py
+
+      - name: Verify clean working tree
+        run: test -z "$(git status --porcelain)"
