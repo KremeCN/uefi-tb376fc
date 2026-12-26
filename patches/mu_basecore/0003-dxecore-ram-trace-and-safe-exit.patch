@@ -1,0 +1,651 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
+index 4c9df94..c69323e 100644
+--- a/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
++++ b/MdeModulePkg/Core/Dxe/Dispatcher/Dispatcher.c
+@@ -446,6 +446,14 @@ CoreDispatcher (
+                       EFI_CORE_DRIVER_ENTRY_SIGNATURE
+                       );
+ 
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++      {
++        extern VOID EFIAPI Tb376fcDispatchProgress (UINT32 Phase);
++        Tb376fcDispatchProgress (0);
++        Tb376fcDispatchProgress (1);
++      }
++#endif
++
+       //
+       // Load the DXE Driver image into memory. If the Driver was transitioned from
+       // Untrused to Scheduled it would have already been loaded so we may need to
+@@ -517,7 +525,19 @@ CoreDispatcher (
+           );
+         ASSERT (DriverEntry->ImageHandle != NULL);
+ 
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++        {
++          extern VOID EFIAPI Tb376fcDispatchProgress (UINT32 Phase);
++          Tb376fcDispatchProgress (2);
++        }
++#endif
+         Status = CoreStartImage (DriverEntry->ImageHandle, NULL, NULL);
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++        {
++          extern VOID EFIAPI Tb376fcDispatchProgress (UINT32 Phase);
++          Tb376fcDispatchProgress (3);
++        }
++#endif
+ 
+         REPORT_STATUS_CODE_WITH_EXTENDED_DATA (
+           EFI_PROGRESS_CODE,
+@@ -1459,15 +1479,27 @@ CoreInitializeDispatcher (
+   VOID
+   )
+ {
++  EFI_STATUS Status;
++
+   PERF_FUNCTION_BEGIN ();
+ 
+-  mFwVolEvent = EfiCreateProtocolNotifyEvent (
+-                  &gEfiFirmwareVolume2ProtocolGuid,
+-                  TPL_CALLBACK,
+-                  CoreFwVolEventProtocolNotify,
+-                  NULL,
+-                  &mFwVolEventRegistration
+-                  );
++  Status = CoreCreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
++                           CoreFwVolEventProtocolNotify, NULL, &mFwVolEvent);
++  if (EFI_ERROR (Status)) {
++    extern VOID RamDxeStop (UINT64 Stage, EFI_STATUS Failure);
++    RamDxeStop (0xD013, Status);
++  }
++  Status = CoreRegisterProtocolNotify (&gEfiFirmwareVolume2ProtocolGuid,
++                                      mFwVolEvent, &mFwVolEventRegistration);
++  if (EFI_ERROR (Status)) {
++    extern VOID RamDxeStop (UINT64 Stage, EFI_STATUS Failure);
++    RamDxeStop (0xD013, Status);
++  }
++  Status = CoreSignalEvent (mFwVolEvent);
++  if (EFI_ERROR (Status)) {
++    extern VOID RamDxeStop (UINT64 Stage, EFI_STATUS Failure);
++    RamDxeStop (0xD013, Status);
++  }
+ 
+   PERF_FUNCTION_END ();
+ }
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain.inf b/MdeModulePkg/Core/Dxe/DxeMain.inf
+index fa21505..3b4b940 100644
+--- a/MdeModulePkg/Core/Dxe/DxeMain.inf
++++ b/MdeModulePkg/Core/Dxe/DxeMain.inf
+@@ -183,6 +183,9 @@
+   gMemoryProtectionDebugProtocolGuid            ## SOMETIMES_PRODUCES        ## MU_CHANGE
+   gEfiMemoryAttributeProtocolGuid               ## CONSUMES                  ## MS_CHANGE
+ 
++[FeaturePcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdDxeRamSafeExit
++
+ [Pcd]
+   gEfiMdeModulePkgTokenSpaceGuid.PcdLoadFixAddressBootTimeCodePageNumber    ## SOMETIMES_CONSUMES
+   gEfiMdeModulePkgTokenSpaceGuid.PcdLoadFixAddressRuntimeCodePageNumber     ## SOMETIMES_CONSUMES
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+index 3c20568..55cffff 100644
+--- a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
++++ b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+@@ -7,6 +7,27 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include "DxeMain.h"
++#include "RamFailStop.h"
++
++volatile UINT64 *gRamDxeTrace;
++VOID
++RamDxeRecord (UINT64 Stage, EFI_STATUS Status, UINT64 Detail)
++{
++  if (gRamDxeTrace != NULL) {
++    gRamDxeTrace[2] = DXE_RAM_TRACE_HEADER;
++    gRamDxeTrace[3] = Detail;
++    gRamDxeTrace[1] = (UINT64)Status;
++    gRamDxeTrace[0] = Stage;
++  }
++}
++
++VOID
++RamDxeStop (UINT64 Stage, EFI_STATUS Status)
++{
++  RamDxeRecord (Stage, Status, 0);
++  CpuDeadLoop ();
++  UNREACHABLE ();
++}
+ 
+ //
+ // DXE Core Global Variables for Protocols from PEI
+@@ -249,19 +270,43 @@ DxeMain (
+   //
+   // Setup the default exception handlers
+   //
++  RAM_POINTER (HobStart, DXE_RAM_STAGE_ENTRY);
++  if (FeaturePcdGet (PcdDxeRamSafeExit)) {
++    EFI_GUID TraceGuid = DXE_RAM_TRACE_GUID;
++    GuidHob = GetNextGuidHob (&TraceGuid, HobStart);
++    if ((GuidHob != NULL) && (GET_GUID_HOB_DATA_SIZE (GuidHob) == sizeof (UINT64))) {
++      UINT64 Address;
++      CopyMem (&Address, GET_GUID_HOB_DATA (GuidHob), sizeof (Address));
++      if ((Address != 0) && (Address <= MAX_UINTN - DXE_RAM_TRACE_LENGTH) &&
++          ((Address & (sizeof (UINT64) - 1)) == 0)) {
++        gRamDxeTrace = (volatile UINT64 *)(UINTN)Address;
++      }
++    }
++  }
++  RamDxeRecord (DXE_RAM_STAGE_ENTRY, EFI_NOT_READY, 0);
+   VectorInfoList = NULL;
+   GuidHob        = GetNextGuidHob (&gEfiVectorHandoffInfoPpiGuid, HobStart);
+   if (GuidHob != NULL) {
+     VectorInfoList = (EFI_VECTOR_HANDOFF_INFO *)(GET_GUID_HOB_DATA (GuidHob));
++    for (Index = 0; Index < GET_GUID_HOB_DATA_SIZE (GuidHob) / sizeof (*VectorInfoList); Index++) {
++      if (VectorInfoList[Index].Attribute == EFI_VECTOR_HANDOFF_LAST_ENTRY) {
++        break;
++      }
++    }
++    if (Index == GET_GUID_HOB_DATA_SIZE (GuidHob) / sizeof (*VectorInfoList)) {
++      RamDxeStop (0xD006, EFI_COMPROMISED_DATA);
++    }
+   }
+ 
+   Status = InitializeCpuExceptionHandlers (VectorInfoList);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+   // Setup Exception Stack
+   //
+   Status = InitializeSeparateExceptionStacks (NULL, NULL);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -272,7 +317,20 @@ DxeMain (
+   //
+   // Initialize Memory Services
+   //
+-  CoreInitializeMemoryServices (&HobStart, &MemoryBaseAddress, &MemoryLength);
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++  {
++    extern VOID EFIAPI Tb376fcCoreProgress (UINT32 Stage);
++    Tb376fcCoreProgress (1);
++  }
++#endif
++  Status = CoreInitializeMemoryServices (&HobStart, &MemoryBaseAddress, &MemoryLength);
++  RAM_REQUIRE (Status, 0xD002);
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++  {
++    extern VOID EFIAPI Tb376fcCoreProgress (UINT32 Stage);
++    Tb376fcCoreProgress (2);
++  }
++#endif
+ 
+   MemoryProfileInit (HobStart);
+ 
+@@ -280,6 +338,7 @@ DxeMain (
+   // Start the Handle Services.
+   //
+   Status = CoreInitializeHandleServices ();
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -288,13 +347,15 @@ DxeMain (
+   Status = CoreInitializeImageServices (HobStart);
+   // MU_CHANGE START Assert Status but omit EFI_NOT_READY as it just implies gCPU is not yet installed
+   if (Status != EFI_NOT_READY) {
+-    ASSERT_EFI_ERROR (Status);
++    RAM_REQUIRE (Status, 0xD001);
++  ASSERT_EFI_ERROR (Status);
+   }
+ 
+   //
+   // Initialize the Global Coherency Domain Services
+   //
+   Status = CoreInitializeGcdServices (&HobStart, MemoryBaseAddress, MemoryLength);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -302,9 +363,11 @@ DxeMain (
+   // Use the templates to initialize the contents of the EFI System Table and EFI Runtime Services Table
+   //
+   gDxeCoreST = AllocateRuntimeCopyPool (sizeof (EFI_SYSTEM_TABLE), &mEfiSystemTableTemplate);
++  RAM_POINTER (gDxeCoreST, 0xD003);
+   ASSERT (gDxeCoreST != NULL);
+ 
+   gDxeCoreRT = AllocateRuntimeCopyPool (sizeof (EFI_RUNTIME_SERVICES), &mEfiRuntimeServicesTableTemplate);
++  RAM_POINTER (gDxeCoreRT, 0xD004);
+   ASSERT (gDxeCoreRT != NULL);
+ 
+   gDxeCoreST->RuntimeServices = gDxeCoreRT;
+@@ -312,6 +375,7 @@ DxeMain (
+   //
+   // Update DXE Core Loaded Image Protocol with allocated UEFI System Table
+   //
++  RAM_POINTER (gDxeCoreLoadedImage, 0xD005);
+   gDxeCoreLoadedImage->SystemTable = gDxeCoreST;
+ 
+   //
+@@ -354,18 +418,21 @@ DxeMain (
+   // Install the DXE Services Table into the EFI System Tables's Configuration Table
+   //
+   Status = CoreInstallConfigurationTable (&gEfiDxeServicesTableGuid, gDxeCoreDS);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+   // Install the HOB List into the EFI System Tables's Configuration Table
+   //
+   Status = CoreInstallConfigurationTable (&gEfiHobListGuid, HobStart);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+   // Install Memory Type Information Table into the EFI System Tables's Configuration Table
+   //
+   Status = CoreInstallConfigurationTable (&gEfiMemoryTypeInformationGuid, &gMemoryTypeInformation);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -375,7 +442,8 @@ DxeMain (
+   //
+   if (PcdGet64 (PcdLoadModuleAtFixAddressEnable) != 0) {
+     Status = CoreInstallConfigurationTable (&gLoadFixedAddressConfigurationTableGuid, &gLoadModuleAtFixAddressConfigurationTable);
+-    ASSERT_EFI_ERROR (Status);
++    RAM_REQUIRE (Status, 0xD001);
++  ASSERT_EFI_ERROR (Status);
+   }
+ 
+   //
+@@ -462,6 +530,7 @@ DxeMain (
+   // Initialize the Event Services
+   //
+   Status = CoreInitializeEventServices ();
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -483,15 +552,21 @@ DxeMain (
+     VectorInfoList = (EFI_VECTOR_HANDOFF_INFO *)(GET_GUID_HOB_DATA (GuidHob));
+     VectorInfo     = VectorInfoList;
+     Index          = 1;
+-    while (VectorInfo->Attribute != EFI_VECTOR_HANDOFF_LAST_ENTRY) {
++    while ((Index <= GET_GUID_HOB_DATA_SIZE (GuidHob) / sizeof (*VectorInfo)) &&
++           (VectorInfo->Attribute != EFI_VECTOR_HANDOFF_LAST_ENTRY)) {
+       VectorInfo++;
+       Index++;
+     }
++    if (Index > GET_GUID_HOB_DATA_SIZE (GuidHob) / sizeof (*VectorInfo)) {
++      RamDxeStop (0xD006, EFI_COMPROMISED_DATA);
++    }
+ 
+     VectorInfo = AllocateCopyPool (sizeof (EFI_VECTOR_HANDOFF_INFO) * Index, (VOID *)VectorInfoList);
++    RAM_POINTER (VectorInfo, 0xD006);
+     ASSERT (VectorInfo != NULL);
+     Status = CoreInstallConfigurationTable (&gEfiVectorHandoffTableGuid, (VOID *)VectorInfo);
+-    ASSERT_EFI_ERROR (Status);
++    RAM_REQUIRE (Status, 0xD001);
++  ASSERT_EFI_ERROR (Status);
+   }
+ 
+   //
+@@ -515,6 +590,7 @@ DxeMain (
+              &gEfiDecompress,
+              NULL
+              );
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -528,15 +604,18 @@ DxeMain (
+   // Produce Firmware Volume Protocols, one for each FV in the HOB list.
+   //
+   Status = FwVolBlockDriverInit (gDxeCoreImageHandle, gDxeCoreST);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   Status = FwVolDriverInit (gDxeCoreImageHandle, gDxeCoreST);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+   // Produce the Section Extraction Protocol
+   //
+   Status = InitializeSectionExtraction (gDxeCoreImageHandle, gDxeCoreST);
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+@@ -547,7 +626,60 @@ DxeMain (
+   //
+   // Invoke the DXE Dispatcher
+   //
+-  CoreDispatcher ();
++  RamDxeRecord (DXE_RAM_STAGE_INIT, EFI_SUCCESS, 0);
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++  {
++    extern VOID EFIAPI Tb376fcCoreProgress (UINT32 Stage);
++    Tb376fcCoreProgress (3);
++  }
++#endif
++  Status = CoreDispatcher ();
++#ifdef TB376FC_POST_DISPATCH_DISPLAY
++  {
++    extern VOID EFIAPI Tb376fcPostDispatchDisplay (VOID);
++    Tb376fcPostDispatchDisplay ();
++  }
++#endif
++  RamDxeRecord (DXE_RAM_STAGE_DISPATCH, Status, 0);
++  if ((Status != EFI_NOT_READY) && (Status != EFI_NOT_FOUND)) {
++    RAM_REQUIRE (Status, DXE_RAM_STAGE_DISPATCH);
++  }
++  {
++    extern EFI_CORE_PROTOCOL_NOTIFY_ENTRY mArchProtocols[];
++    UINT64 Missing = 0;
++    for (Index = 0; mArchProtocols[Index].ProtocolGuid != NULL; Index++) {
++      if (!mArchProtocols[Index].Present) {
++        Missing |= (Index < 63) ? LShiftU64 (1, Index) : LShiftU64 (1, 63);
++      }
++    }
++    if (FeaturePcdGet (PcdDxeRamSafeExit)) {
++      EFI_GUID ResultGuid = DXE_RAM_SERVICE_RESULT_GUID;
++      DXE_RAM_SERVICE_RESULT *Result = NULL;
++      UINT64 Detail;
++
++      Status = CoreLocateProtocol (&ResultGuid, NULL, (VOID **)&Result);
++      Status = DxeRamConsumeResult (Status, Result, Missing, &Detail);
++      {
++        EFI_GUID AppGuid = DXE_RAM_APP_RESULT_GUID;
++        DXE_RAM_APP_RESULT *App = NULL;
++        EFI_STATUS AppStatus = CoreLocateProtocol (&AppGuid, NULL, (VOID **)&App);
++
++        Detail |= DxeRamAppDetail (AppStatus, App);
++      }
++      RamDxeRecord (DXE_RAM_STAGE_EXIT, Status, Detail);
++      CpuDeadLoop ();
++      UNREACHABLE ();
++    }
++    Status = CoreAllEfiServicesAvailable ();
++    if (EFI_ERROR (Status) ||
++        (gBds == NULL) || (gBds->Entry == NULL)) {
++      RamDxeRecord (DXE_RAM_STAGE_EXIT,
++                    (EFI_ERROR (Status) || (gBds == NULL) || (gBds->Entry == NULL)) ?
++                    EFI_NOT_READY : EFI_SUCCESS, Missing);
++      CpuDeadLoop ();
++      UNREACHABLE ();
++    }
++  }
+ 
+   //
+   // Display Architectural protocols that were not loaded if this is DEBUG build
+@@ -578,6 +710,7 @@ DxeMain (
+       );
+   }
+ 
++  RAM_REQUIRE (Status, 0xD001);
+   ASSERT_EFI_ERROR (Status);
+ 
+   //
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain/DxeProtocolNotify.c b/MdeModulePkg/Core/Dxe/DxeMain/DxeProtocolNotify.c
+index 3fe0294..a79b53c 100644
+--- a/MdeModulePkg/Core/Dxe/DxeMain/DxeProtocolNotify.c
++++ b/MdeModulePkg/Core/Dxe/DxeMain/DxeProtocolNotify.c
+@@ -9,6 +9,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include "DxeMain.h"
++#include "RamFailStop.h"
+ 
+ //
+ // DXE Core Global Variables for all of the Architectural Protocols.
+@@ -127,9 +128,13 @@ GenericProtocolNotify (
+   // See if the expected protocol is present in the handle database
+   //
+   Status = CoreLocateProtocol (Entry->ProtocolGuid, Entry->Registration, &Protocol);
+-  if (EFI_ERROR (Status)) {
++  if ((Status == EFI_NOT_FOUND) || (Status == EFI_NOT_READY)) {
+     return;
+   }
++  RAM_REQUIRE (Status, 0xD011);
++  if ((Entry->Protocol != NULL) && (Protocol == NULL)) {
++    RamDxeStop (0xD011, EFI_COMPROMISED_DATA);
++  }
+ 
+   //
+   // Mark the protocol as present
+@@ -152,7 +157,11 @@ GenericProtocolNotify (
+     //
+     // Register the Core timer tick handler with the Timer AP
+     //
+-    gTimer->RegisterHandler (gTimer, CoreTimerTick);
++    if (gTimer->RegisterHandler == NULL) {
++      RamDxeStop (0xD012, EFI_COMPROMISED_DATA);
++    }
++    Status = gTimer->RegisterHandler (gTimer, CoreTimerTick);
++    RAM_REQUIRE (Status, 0xD012);
+   }
+ 
+   if (CompareGuid (Entry->ProtocolGuid, &gEfiRuntimeArchProtocolGuid)) {
+@@ -225,6 +234,7 @@ CoreNotifyOnProtocolEntryTable (
+                Entry,
+                &Entry->Event
+                );
++    RAM_REQUIRE (Status, 0xD010);
+     ASSERT_EFI_ERROR (Status);
+ 
+     //
+@@ -235,6 +245,7 @@ CoreNotifyOnProtocolEntryTable (
+                Entry->Event,
+                &Entry->Registration
+                );
++    RAM_REQUIRE (Status, 0xD010);
+     ASSERT_EFI_ERROR (Status);
+   }
+ }
+diff --git a/MdeModulePkg/MdeModulePkg.dec b/MdeModulePkg/MdeModulePkg.dec
+index 750dcb1..6b6f1eb 100644
+--- a/MdeModulePkg/MdeModulePkg.dec
++++ b/MdeModulePkg/MdeModulePkg.dec
+@@ -881,6 +881,9 @@
+   ## MU_CHANGE END
+ 
+ [PcdsFeatureFlag]
++  ## Stop after DXE dispatch without entering BDS on RAM-only platforms.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdDxeRamSafeExit|FALSE|BOOLEAN|0x00010FFE
++
+   ## Indicates if the platform can support update capsule across a system reset.<BR><BR>
+   #   TRUE  - Supports update capsule across a system reset.<BR>
+   #   FALSE - Does not support update capsule across a system reset.<BR>
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain/RamFailStop.h b/MdeModulePkg/Core/Dxe/DxeMain/RamFailStop.h
+new file mode 100644
+--- /dev/null
++++ b/MdeModulePkg/Core/Dxe/DxeMain/RamFailStop.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef DXE_RAM_FAIL_STOP_H
++#define DXE_RAM_FAIL_STOP_H
++#include <Guid/DxeRamTrace.h>
++extern volatile UINT64 *gRamDxeTrace;
++VOID RamDxeStop (UINT64 Stage, EFI_STATUS Status);
++VOID RamDxeRecord (UINT64 Stage, EFI_STATUS Status, UINT64 Detail);
++#define RAM_REQUIRE(Status, Stage) do { EFI_STATUS RamStatus = (Status); if (EFI_ERROR (RamStatus)) { RamDxeStop ((Stage), RamStatus); } } while (0)
++#define RAM_POINTER(Pointer, Stage) do { if ((Pointer) == NULL) { RamDxeStop ((Stage), EFI_OUT_OF_RESOURCES); } } while (0)
++#endif
+diff --git a/MdeModulePkg/Include/Guid/DxeRamTrace.h b/MdeModulePkg/Include/Guid/DxeRamTrace.h
+new file mode 100644
+--- /dev/null
++++ b/MdeModulePkg/Include/Guid/DxeRamTrace.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef DXE_RAM_TRACE_H_
++#define DXE_RAM_TRACE_H_
++
++#define DXE_RAM_TRACE_GUID { 0xbdb927da, 0x343f, 0x4d6a, { 0x95, 0x26, 0xb3, 0xe7, 0xbb, 0x21, 0xed, 0x7b } }
++#define DXE_RAM_WITNESS_GUID { 0x5820bf41, 0xea23, 0x49af, { 0xa5, 0x29, 0x43, 0x91, 0x66, 0x02, 0x37, 0xde } }
++#define DXE_RAM_TRACE_VERSION 1
++#define DXE_RAM_TRACE_LENGTH 32
++#define DXE_RAM_TRACE_HEADER ((UINT64)DXE_RAM_TRACE_VERSION | ((UINT64)DXE_RAM_TRACE_LENGTH << 32))
++#define DXE_RAM_STAGE_ENTRY 0xD000
++#define DXE_RAM_STAGE_INIT 0xD001
++#define DXE_RAM_STAGE_DISPATCH 0xD020
++#define DXE_RAM_STAGE_EXIT 0xD0FF
++#define DXE_RAM_SERVICE_RESULT_GUID \
++  { 0x513a49f2, 0x6d81, 0x4b3c, { 0x9a, 0x74, 0xd2, 0x38, 0x67, 0xc1, 0x05, 0xbe } }
++#define DXE_RAM_PROVIDER_REQUIRED 0x0F
++#define DXE_RAM_SERVICE_REQUIRED 0x7F
++
++/* Wire-compatible with platform RamServiceResult.h, including on IA32.
++   This protocol is boot-services lifetime; Completed is committed last. */
++typedef struct {
++  UINT32 Version;
++  UINT32 Length;
++  UINT64 Providers;
++  UINT64 Services;
++  EFI_STATUS Status;
++  EFI_STATUS CleanupStatus;
++  UINT32 Step;
++  UINT32 Completed;
++} DXE_RAM_SERVICE_RESULT;
++
++/* Exit Detail: missing architecture bits [15:0], providers [23:16],
++   services [31:24], step [47:32], valid-schema bit 48, completed bit 49,
++   cleanup-error bit 50. Masks and step are intentionally truncated;
++   the located protocol retains the full results, without another HOB. */
++STATIC inline
++EFI_STATUS
++DxeRamConsumeResult (
++  IN EFI_STATUS LocateStatus,
++  IN CONST DXE_RAM_SERVICE_RESULT *Result,
++  IN UINT64 Missing,
++  OUT UINT64 *Detail
++  )
++{
++  *Detail = Missing & 0xFFFF;
++  if (EFI_ERROR (LocateStatus)) {
++    return ((LocateStatus == EFI_NOT_FOUND) || (LocateStatus == EFI_NOT_READY)) ?
++           EFI_NOT_READY : LocateStatus;
++  }
++  if ((Result == NULL) || (Result->Version != DXE_RAM_TRACE_VERSION) ||
++      (Result->Length < sizeof (*Result))) {
++    return EFI_COMPROMISED_DATA;
++  }
++  *Detail |= ((Result->Providers & 0xFF) << 16) |
++             ((Result->Services & 0xFF) << 24) |
++             ((UINT64)(Result->Step & 0xFFFF) << 32) |
++             ((UINT64)1 << 48);
++  if (Result->Completed == 1) {
++    *Detail |= (UINT64)1 << 49;
++  }
++  if (EFI_ERROR (Result->CleanupStatus)) {
++    *Detail |= (UINT64)1 << 50;
++  }
++  if (Result->Completed != 1) {
++    return EFI_NOT_READY;
++  }
++  if (EFI_ERROR (Result->Status)) {
++    return Result->Status;
++  }
++  if (EFI_ERROR (Result->CleanupStatus)) {
++    return Result->CleanupStatus;
++  }
++  if (((Result->Providers & DXE_RAM_PROVIDER_REQUIRED) != DXE_RAM_PROVIDER_REQUIRED) ||
++      ((Result->Services & DXE_RAM_SERVICE_REQUIRED) != DXE_RAM_SERVICE_REQUIRED) ||
++      (Missing != 0)) {
++    return EFI_NOT_READY;
++  }
++  return EFI_SUCCESS;
++}
++
++/* Optional board application result. Leading fields are wire-compatible with
++   the platform OfflineApp.h result; absence leaves every application bit clear.
++   Exit Detail application bits: valid schema 51, attempted 52, entry 53,
++   pass 54, returned 55, RAM subset 56. They never change the exit status. */
++#define DXE_RAM_APP_RESULT_GUID \
++  { 0x067f391a, 0x82e5, 0x4cb6, { 0xa9, 0x72, 0x37, 0x6f, 0xc0, 0x01, 0x00, 0x02 } }
++typedef struct {
++  UINT32 Version;
++  UINT32 Length;
++  UINT32 Attempted;
++  UINT32 Entry;
++  UINT32 Pass;
++  UINT32 Returned;
++  UINT32 RamSubset;
++} DXE_RAM_APP_RESULT;
++
++STATIC inline
++UINT64
++DxeRamAppDetail (
++  IN EFI_STATUS LocateStatus,
++  IN CONST DXE_RAM_APP_RESULT *App
++  )
++{
++  UINT64 Detail;
++  if (EFI_ERROR (LocateStatus) || (App == NULL) || (App->Version != 1) ||
++      (App->Length < sizeof (*App))) {
++    return 0;
++  }
++  Detail = (UINT64)1 << 51;
++  if (App->Attempted == 1) Detail |= (UINT64)1 << 52;
++  if (App->Entry == 1) Detail |= (UINT64)1 << 53;
++  if (App->Pass == 1) Detail |= (UINT64)1 << 54;
++  if (App->Returned == 1) Detail |= (UINT64)1 << 55;
++  if (App->RamSubset == 1) Detail |= (UINT64)1 << 56;
++  return Detail;
++}
++
++#define DXE_RAM_WITNESS_CAPACITY 32
++#define DXE_RAM_RESULT_PROVIDER 1
++#define DXE_RAM_RESULT_SERVICE 2
++
++typedef struct {
++  UINT32 Kind;
++  UINT32 Id;
++  UINT64 Status;
++} DXE_RAM_RESULT;
++
++/* BuildGuidHob with sizeof (DXE_RAM_WITNESS), zero it, then initialize
++   Version and Length before publishing results. No append allocates memory.
++   Count is committed last; producers must serialize at TPL_NOTIFY or higher. */
++typedef struct {
++  UINT32 Version;
++  UINT32 Length;
++  UINT32 Count;
++  UINT32 Dropped;
++  DXE_RAM_RESULT Results[DXE_RAM_WITNESS_CAPACITY];
++} DXE_RAM_WITNESS;
++
++STATIC inline
++BOOLEAN
++DxeRamAppendResult (
++  IN OUT DXE_RAM_WITNESS *Record,
++  IN UINTN Available,
++  IN UINT32 Kind,
++  IN UINT32 Id,
++  IN EFI_STATUS Status
++  )
++{
++  UINT32 Index;
++  if ((Record == NULL) || (Available < sizeof (*Record)) ||
++      (Record->Version != DXE_RAM_TRACE_VERSION) ||
++      (Record->Length != sizeof (*Record))) {
++    return FALSE;
++  }
++  Index = Record->Count;
++  if (Index >= DXE_RAM_WITNESS_CAPACITY) {
++    if (Record->Dropped != MAX_UINT32) {
++      Record->Dropped++;
++    }
++    return FALSE;
++  }
++  Record->Results[Index].Kind = Kind;
++  Record->Results[Index].Id = Id;
++  Record->Results[Index].Status = (UINT64)Status;
++  Record->Count = Index + 1;
++  return TRUE;
++}
++#endif

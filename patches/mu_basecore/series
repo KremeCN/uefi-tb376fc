@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+0001-prepi-sec-hob-and-fwvol-hardening.patch
+0002-arm-cpudxe-and-arch-timer-hardening.patch
+0003-dxecore-ram-trace-and-safe-exit.patch

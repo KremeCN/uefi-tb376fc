@@ -1,0 +1,981 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/EmbeddedPkg/Include/Library/PrePiLib.h b/EmbeddedPkg/Include/Library/PrePiLib.h
+index a63cf74..7ba7b33 100644
+--- a/EmbeddedPkg/Include/Library/PrePiLib.h
++++ b/EmbeddedPkg/Include/Library/PrePiLib.h
+@@ -9,6 +9,17 @@
+ 
+ #pragma once
+ 
++// First failure survives generated VOID constructor and standard HOB builder ABIs.
++EFI_STATUS EFIAPI PrePiGetErrorStatus (VOID);
++VOID EFIAPI PrePiRecordError (IN EFI_STATUS Status);
++EFI_STATUS EFIAPI PrePiValidateHobList (VOID);
++EFI_STATUS EFIAPI PrePiBuildResourceDescriptorHob (EFI_RESOURCE_TYPE Type, EFI_RESOURCE_ATTRIBUTE_TYPE Attributes, EFI_PHYSICAL_ADDRESS Base, UINT64 Length);
++EFI_STATUS EFIAPI PrePiBuildStackHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length);
++EFI_STATUS EFIAPI PrePiBuildCpuHob (UINT8 MemoryBits, UINT8 IoBits);
++EFI_STATUS EFIAPI PrePiBuildFvHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length);
++EFI_STATUS EFIAPI PrePiBuildModuleHob (CONST EFI_GUID *Name, EFI_PHYSICAL_ADDRESS Base, UINT64 Length, EFI_PHYSICAL_ADDRESS Entry);
++EFI_STATUS EFIAPI PrePiUpdateStackHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length);
++
+ #include <Guid/ExtractSection.h>
+ #include <Pi/PiPeiCis.h>
+ 
+diff --git a/EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.c b/EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.c
+index e6d72ad..2abf1ab 100644
+--- a/EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.c
++++ b/EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.c
+@@ -31,6 +31,9 @@ GetSavedData (
+   GUID               SavedDataGuid = PRE_PI_EXTRACT_GUIDED_SECTION_DATA_GUID;
+ 
+   GuidHob = GetFirstGuidHob (&SavedDataGuid);
++  if (GuidHob == NULL) {
++    return NULL;
++  }
+   GuidHob++;
+ 
+   return (PRE_PI_EXTRACT_GUIDED_SECTION_DATA *)GuidHob;
+@@ -50,11 +53,14 @@ ExtractGuidedSectionRegisterHandlers (
+   //
+   // Check input parameter.
+   //
+-  if (SectionGuid == NULL) {
++  if ((SectionGuid == NULL) || (GetInfoHandler == NULL) || (DecodeHandler == NULL)) {
+     return RETURN_INVALID_PARAMETER;
+   }
+ 
+   SavedData = GetSavedData ();
++  if (SavedData == NULL) {
++    return RETURN_NOT_READY;
++  }
+ 
+   //
+   // Search the match registered GetInfo handler for the input guided section.
+@@ -78,6 +84,7 @@ ExtractGuidedSectionRegisterHandlers (
+   // Check the global table is enough to contain new Handler.
+   //
+   if (SavedData->NumberOfExtractHandler >= PcdGet32 (PcdMaximumGuidedExtractHandler)) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
+     return RETURN_OUT_OF_RESOURCES;
+   }
+ 
+@@ -88,7 +95,7 @@ ExtractGuidedSectionRegisterHandlers (
+   SavedData->ExtractDecodeHandlerTable[SavedData->NumberOfExtractHandler]    = DecodeHandler;
+   SavedData->ExtractGetInfoHandlerTable[SavedData->NumberOfExtractHandler++] = GetInfoHandler;
+ 
+-  return RETURN_SUCCESS;
++  return PrePiGetErrorStatus ();
+ }
+ 
+ UINTN
+@@ -102,6 +109,9 @@ ExtractGuidedSectionGetGuidList (
+   ASSERT (ExtractHandlerGuidTable != NULL);
+ 
+   SavedData = GetSavedData ();
++  if ((SavedData == NULL) || (ExtractHandlerGuidTable == NULL)) {
++    return 0;
++  }
+ 
+   *ExtractHandlerGuidTable = SavedData->ExtractHandlerGuidTable;
+   return SavedData->NumberOfExtractHandler;
+@@ -124,11 +134,14 @@ ExtractGuidedSectionGetInfo (
+     return RETURN_INVALID_PARAMETER;
+   }
+ 
+-  ASSERT (OutputBufferSize != NULL);
+-  ASSERT (ScratchBufferSize != NULL);
+-  ASSERT (SectionAttribute != NULL);
++  if ((OutputBufferSize == NULL) || (ScratchBufferSize == NULL) || (SectionAttribute == NULL)) {
++    return RETURN_INVALID_PARAMETER;
++  }
+ 
+   SavedData = GetSavedData ();
++  if (SavedData == NULL) {
++    return RETURN_NOT_READY;
++  }
+ 
+   if (IS_SECTION2 (InputSection)) {
+     SectionDefinitionGuid = &(((EFI_GUID_DEFINED_SECTION2 *)InputSection)->SectionDefinitionGuid);
+@@ -180,10 +193,14 @@ ExtractGuidedSectionDecode (
+     return RETURN_INVALID_PARAMETER;
+   }
+ 
+-  ASSERT (OutputBuffer != NULL);
+-  ASSERT (AuthenticationStatus != NULL);
++  if ((OutputBuffer == NULL) || (AuthenticationStatus == NULL)) {
++    return RETURN_INVALID_PARAMETER;
++  }
+ 
+   SavedData = GetSavedData ();
++  if (SavedData == NULL) {
++    return RETURN_NOT_READY;
++  }
+ 
+   if (IS_SECTION2 (InputSection)) {
+     SectionDefinitionGuid = &(((EFI_GUID_DEFINED_SECTION2 *)InputSection)->SectionDefinitionGuid);
+@@ -226,22 +243,37 @@ ExtractGuidedSectionLibConstructor (
+ {
+   PRE_PI_EXTRACT_GUIDED_SECTION_DATA  SavedData;
+   GUID                                HobGuid = PRE_PI_EXTRACT_GUIDED_SECTION_DATA_GUID;
++  UINTN                               HandlerCount;
++
++  if (EFI_ERROR (PrePiGetErrorStatus ())) {
++    return PrePiGetErrorStatus ();
++  }
++  HandlerCount = PcdGet32 (PcdMaximumGuidedExtractHandler);
++  if ((HandlerCount > MAX_UINTN / sizeof (GUID)) ||
++      (HandlerCount > MAX_UINTN / sizeof (EXTRACT_GUIDED_SECTION_DECODE_HANDLER)) ||
++      (HandlerCount > MAX_UINTN / sizeof (EXTRACT_GUIDED_SECTION_GET_INFO_HANDLER))) {
++    PrePiRecordError (EFI_BAD_BUFFER_SIZE);
++    return RETURN_BAD_BUFFER_SIZE;
++  }
+ 
+   //
+   // Allocate global pool space to store the registered handler and its guid value.
+   //
+   SavedData.ExtractHandlerGuidTable = (GUID *)AllocatePool (PcdGet32 (PcdMaximumGuidedExtractHandler) * sizeof (GUID));
+   if (SavedData.ExtractHandlerGuidTable == NULL) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
+     return RETURN_OUT_OF_RESOURCES;
+   }
+ 
+   SavedData.ExtractDecodeHandlerTable = (EXTRACT_GUIDED_SECTION_DECODE_HANDLER *)AllocatePool (PcdGet32 (PcdMaximumGuidedExtractHandler) * sizeof (EXTRACT_GUIDED_SECTION_DECODE_HANDLER));
+   if (SavedData.ExtractDecodeHandlerTable == NULL) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
+     return RETURN_OUT_OF_RESOURCES;
+   }
+ 
+   SavedData.ExtractGetInfoHandlerTable = (EXTRACT_GUIDED_SECTION_GET_INFO_HANDLER *)AllocatePool (PcdGet32 (PcdMaximumGuidedExtractHandler) * sizeof (EXTRACT_GUIDED_SECTION_GET_INFO_HANDLER));
+   if (SavedData.ExtractGetInfoHandlerTable == NULL) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
+     return RETURN_OUT_OF_RESOURCES;
+   }
+ 
+@@ -250,7 +282,10 @@ ExtractGuidedSectionLibConstructor (
+   //
+   SavedData.NumberOfExtractHandler = 0;
+ 
+-  BuildGuidDataHob (&HobGuid, &SavedData, sizeof (SavedData));
++  if (BuildGuidDataHob (&HobGuid, &SavedData, sizeof (SavedData)) == NULL) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
++    return RETURN_OUT_OF_RESOURCES;
++  }
+ 
+-  return RETURN_SUCCESS;
++  return PrePiGetErrorStatus ();
+ }
+diff --git a/EmbeddedPkg/Library/PrePiHobLib/Hob.c b/EmbeddedPkg/Library/PrePiHobLib/Hob.c
+index a25ea74..f2aa151 100644
+--- a/EmbeddedPkg/Library/PrePiHobLib/Hob.c
++++ b/EmbeddedPkg/Library/PrePiHobLib/Hob.c
+@@ -21,6 +21,91 @@
+ #include <Guid/ExtractSection.h>
+ #include <Guid/MemoryTypeInformation.h>
+ #include <Guid/MemoryAllocationHob.h>
++#include <Library/PrePiLib.h>
++
++STATIC EFI_STATUS mPrePiErrorStatus;
++
++STATIC EFI_STATUS
++PrePiInvalidParameter (VOID)
++{
++  PrePiRecordError (EFI_INVALID_PARAMETER);
++  return EFI_INVALID_PARAMETER;
++}
++
++EFI_STATUS EFIAPI
++PrePiBuildResourceDescriptorHob (EFI_RESOURCE_TYPE Type, EFI_RESOURCE_ATTRIBUTE_TYPE Attributes, EFI_PHYSICAL_ADDRESS Base, UINT64 Length)
++{
++  if (Length > MAX_UINT64 - Base) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  BuildResourceDescriptorHob (Type, Attributes, Base, Length);
++  return PrePiGetErrorStatus ();
++}
++
++EFI_STATUS EFIAPI
++PrePiBuildFvHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length)
++{
++  if ((Length == 0) || (Length > MAX_UINT64 - Base)) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  BuildFvHob (Base, Length);
++  return PrePiGetErrorStatus ();
++}
++
++EFI_STATUS EFIAPI
++PrePiBuildCpuHob (UINT8 MemoryBits, UINT8 IoBits)
++{
++  if ((MemoryBits == 0) || (MemoryBits > 64) || (IoBits > 64)) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  BuildCpuHob (MemoryBits, IoBits);
++  return PrePiGetErrorStatus ();
++}
++
++STATIC BOOLEAN
++PrePiPageRange (EFI_PHYSICAL_ADDRESS Base, UINT64 Length)
++{
++  return (Length != 0) && ((Base & EFI_PAGE_MASK) == 0) &&
++         ((Length & EFI_PAGE_MASK) == 0) && (Length <= MAX_UINT64 - Base);
++}
++
++EFI_STATUS EFIAPI
++PrePiBuildStackHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length)
++{
++  if (!PrePiPageRange (Base, Length)) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  BuildStackHob (Base, Length);
++  return PrePiGetErrorStatus ();
++}
++
++EFI_STATUS EFIAPI
++PrePiBuildModuleHob (CONST EFI_GUID *Name, EFI_PHYSICAL_ADDRESS Base, UINT64 Length, EFI_PHYSICAL_ADDRESS Entry)
++{
++  if ((Name == NULL) || !PrePiPageRange (Base, Length) ||
++      (Entry < Base) || (Entry - Base >= Length)) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  BuildModuleHob (Name, Base, Length, Entry);
++  return PrePiGetErrorStatus ();
++}
++
++EFI_STATUS EFIAPI
++PrePiUpdateStackHob (EFI_PHYSICAL_ADDRESS Base, UINT64 Length)
++{
++  if (!PrePiPageRange (Base, Length)) return PrePiInvalidParameter ();
++  if (EFI_ERROR (PrePiGetErrorStatus ())) return PrePiGetErrorStatus ();
++  if (EFI_ERROR (PrePiValidateHobList ())) return PrePiInvalidParameter ();
++  UpdateStackHob (Base, Length);
++  return PrePiGetErrorStatus ();
++}
++
++EFI_STATUS EFIAPI PrePiGetErrorStatus (VOID)
++{
++  return mPrePiErrorStatus;
++}
++
++VOID EFIAPI PrePiRecordError (IN EFI_STATUS Status)
++{
++  if (!EFI_ERROR (mPrePiErrorStatus) && EFI_ERROR (Status)) {
++    mPrePiErrorStatus = Status;
++  }
++}
+ 
+ VOID
+ BuildMemoryTypeInformationHob (
+@@ -74,6 +159,18 @@ HobConstructor (
+   EFI_HOB_HANDOFF_INFO_TABLE  *Hob;
+   EFI_HOB_GENERIC_HEADER      *HobEnd;
+ 
++  if ((EfiMemoryBegin == NULL) || (EfiFreeMemoryBottom == NULL) ||
++      (EfiMemoryLength > MAX_UINTN - (UINTN)EfiMemoryBegin) ||
++      (((UINTN)EfiFreeMemoryBottom & 7) != 0) ||
++      ((UINTN)EfiFreeMemoryBottom < (UINTN)EfiMemoryBegin) ||
++      ((UINTN)EfiFreeMemoryTop > (UINTN)EfiMemoryBegin + EfiMemoryLength) ||
++      ((UINTN)EfiFreeMemoryTop < (UINTN)EfiFreeMemoryBottom) ||
++      ((UINTN)EfiFreeMemoryTop - (UINTN)EfiFreeMemoryBottom <
++       sizeof (*Hob) + sizeof (*HobEnd))) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
++
+   Hob    = EfiFreeMemoryBottom;
+   HobEnd = (EFI_HOB_GENERIC_HEADER *)(Hob+1);
+ 
+@@ -97,6 +194,38 @@ HobConstructor (
+   return Hob;
+ }
+ 
++EFI_STATUS EFIAPI
++PrePiValidateHobList (VOID)
++{
++  EFI_HOB_HANDOFF_INFO_TABLE *H;
++  EFI_HOB_GENERIC_HEADER *End;
++
++  H = GetHobList ();
++  if ((H == NULL) || (((UINTN)H & 7) != 0)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  if ((H->Header.HobType != EFI_HOB_TYPE_HANDOFF) ||
++      (H->Header.HobLength != sizeof (*H)) || (H->Header.Reserved != 0) ||
++      (H->Version != EFI_HOB_HANDOFF_TABLE_VERSION) ||
++      ((UINTN)H > MAX_UINTN - sizeof (*H)) ||
++      (H->EfiMemoryBottom > (UINTN)H) ||
++      (H->EfiMemoryTop > MAX_UINTN) ||
++      (H->EfiFreeMemoryTop > H->EfiMemoryTop) ||
++      (H->EfiFreeMemoryBottom > H->EfiFreeMemoryTop) ||
++      (H->EfiEndOfHobList < (UINTN)H + sizeof (*H)) ||
++      ((H->EfiEndOfHobList & 7) != 0) ||
++      (H->EfiFreeMemoryBottom < sizeof (*End)) ||
++      (H->EfiEndOfHobList != H->EfiFreeMemoryBottom - sizeof (*End))) {
++    return EFI_INVALID_PARAMETER;
++  }
++  End = (VOID *)(UINTN)H->EfiEndOfHobList;
++  if ((End->HobType != EFI_HOB_TYPE_END_OF_HOB_LIST) ||
++      (End->HobLength != sizeof (*End)) || (End->Reserved != 0)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  return EFI_SUCCESS;
++}
++
+ VOID *
+ CreateHob (
+   IN  UINT16  HobType,
+@@ -108,12 +237,38 @@ CreateHob (
+   EFI_PHYSICAL_ADDRESS        FreeMemory;
+   VOID                        *Hob;
+ 
++  if (EFI_ERROR (PrePiValidateHobList ())) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
+   HandOffHob = GetHobList ();
+ 
+   //
+   // Check Length to avoid data overflow.
+   //
+-  if (HobLength > MAX_UINT16 - 0x7) {
++  if ((HandOffHob == NULL) || (HobLength < sizeof (EFI_HOB_GENERIC_HEADER)) ||
++      (HobLength > MAX_UINT16 - 0x7) ||
++      (HandOffHob->EfiFreeMemoryTop < HandOffHob->EfiFreeMemoryBottom)) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
++
++  if ((HandOffHob->Header.HobType != EFI_HOB_TYPE_HANDOFF) ||
++      (HandOffHob->Header.HobLength != sizeof (*HandOffHob)) ||
++      (HandOffHob->EfiMemoryBottom > (UINTN)HandOffHob) ||
++      (HandOffHob->EfiMemoryTop < HandOffHob->EfiFreeMemoryTop) ||
++      (HandOffHob->EfiEndOfHobList < (UINTN)HandOffHob + sizeof (*HandOffHob)) ||
++      ((HandOffHob->EfiEndOfHobList & 7) != 0) ||
++      (HandOffHob->EfiFreeMemoryBottom < sizeof (*HobEnd)) ||
++      (HandOffHob->EfiEndOfHobList != HandOffHob->EfiFreeMemoryBottom - sizeof (*HobEnd)) ||
++      (HobType == EFI_HOB_TYPE_END_OF_HOB_LIST)) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
++  HobEnd = (VOID *)(UINTN)HandOffHob->EfiEndOfHobList;
++  if ((HobEnd->HobType != EFI_HOB_TYPE_END_OF_HOB_LIST) ||
++      (HobEnd->HobLength != sizeof (*HobEnd)) || (HobEnd->Reserved != 0)) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
+     return NULL;
+   }
+ 
+@@ -122,6 +277,7 @@ CreateHob (
+   FreeMemory = HandOffHob->EfiFreeMemoryTop - HandOffHob->EfiFreeMemoryBottom;
+ 
+   if (FreeMemory < HobLength) {
++    PrePiRecordError (EFI_OUT_OF_RESOURCES);
+     return NULL;
+   }
+ 
+@@ -165,6 +321,10 @@ BuildResourceDescriptorHob (
+ {
+   EFI_HOB_RESOURCE_DESCRIPTOR  *Hob;
+ 
++  if (NumberOfBytes > MAX_UINT64 - PhysicalStart) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   Hob = CreateHob (EFI_HOB_TYPE_RESOURCE_DESCRIPTOR, sizeof (EFI_HOB_RESOURCE_DESCRIPTOR));
+   ASSERT (Hob != NULL);
+   if (Hob == NULL) {
+@@ -231,7 +391,9 @@ BuildFvHobs (
+ {
+   EFI_RESOURCE_ATTRIBUTE_TYPE  Resource;
+ 
+-  BuildFvHob (PhysicalStart, NumberOfBytes);
++  if (EFI_ERROR (PrePiBuildFvHob (PhysicalStart, NumberOfBytes))) {
++    return;
++  }
+ 
+   if (ResourceAttribute == NULL) {
+     Resource = (EFI_RESOURCE_ATTRIBUTE_PRESENT    |
+@@ -270,13 +432,29 @@ GetNextHob (
+ {
+   EFI_PEI_HOB_POINTERS  Hob;
+ 
+-  ASSERT (HobStart != NULL);
++  if ((HobStart == NULL) || EFI_ERROR (PrePiValidateHobList ())) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
+ 
+   Hob.Raw = (UINT8 *)HobStart;
+   //
+   // Parse the HOB list until end of list or matching type is found.
+   //
+-  while (!END_OF_HOB_LIST (Hob)) {
++  while ((UINTN)Hob.Raw < ((EFI_HOB_HANDOFF_INFO_TABLE *)GetHobList ())->EfiEndOfHobList) {
++    UINTN End;
++    End = (UINTN)((EFI_HOB_HANDOFF_INFO_TABLE *)GetHobList ())->EfiEndOfHobList;
++    if (((UINTN)Hob.Raw < (UINTN)GetHobList ()) || (((UINTN)Hob.Raw & 7) != 0) ||
++        (End - (UINTN)Hob.Raw < sizeof (EFI_HOB_GENERIC_HEADER)) ||
++        (Hob.Header->HobLength < sizeof (EFI_HOB_GENERIC_HEADER)) ||
++        ((Hob.Header->HobLength & 7) != 0) ||
++        (Hob.Header->HobLength > End - (UINTN)Hob.Raw) ||
++        ((Type == EFI_HOB_TYPE_MEMORY_ALLOCATION) &&
++         (Hob.Header->HobType == Type) &&
++         (Hob.Header->HobLength < sizeof (EFI_HOB_MEMORY_ALLOCATION)))) {
++      PrePiRecordError (EFI_INVALID_PARAMETER);
++      return NULL;
++    }
+     if (Hob.Header->HobType == Type) {
+       return Hob.Raw;
+     }
+@@ -411,6 +589,9 @@ SetBootMode (
+ {
+   EFI_PEI_HOB_POINTERS  Hob;
+ 
++  if (EFI_ERROR (PrePiValidateHobList ())) {
++    return PrePiInvalidParameter ();
++  }
+   Hob.Raw                               = GetHobList ();
+   Hob.HandoffInformationTable->BootMode = BootMode;
+   return EFI_SUCCESS;
+@@ -442,6 +623,11 @@ BuildModuleHob (
+ {
+   EFI_HOB_MEMORY_ALLOCATION_MODULE  *Hob;
+ 
++  if ((ModuleName == NULL) || !PrePiPageRange (MemoryAllocationModule, ModuleLength) ||
++      (EntryPoint < MemoryAllocationModule) || (EntryPoint - MemoryAllocationModule >= ModuleLength)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   ASSERT (
+     IS_ALIGNED (MemoryAllocationModule, EFI_PAGE_SIZE) &&
+     IS_ALIGNED (ModuleLength, EFI_PAGE_SIZE)
+@@ -498,6 +684,10 @@ BuildGuidHob (
+   // Make sure that data length is not too long.
+   //
+   ASSERT (DataLength <= (0xffff - sizeof (EFI_HOB_GUID_TYPE)));
++  if ((Guid == NULL) || (DataLength > MAX_UINT16 - 7 - sizeof (EFI_HOB_GUID_TYPE))) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
+ 
+   Hob = CreateHob (EFI_HOB_TYPE_GUID_EXTENSION, (UINT16)(sizeof (EFI_HOB_GUID_TYPE) + DataLength));
+   ASSERT (Hob != NULL);
+@@ -540,6 +730,11 @@ BuildGuidDataHob (
+   VOID  *HobData;
+ 
+   ASSERT (Data != NULL || DataLength == 0);
++  if (((Data == NULL) && (DataLength != 0)) ||
++      ((DataLength != 0) && (DataLength - 1 > MAX_UINTN - (UINTN)Data))) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return NULL;
++  }
+ 
+   HobData = BuildGuidHob (Guid, DataLength);
+   if (HobData == NULL) {
+@@ -570,6 +765,10 @@ BuildFvHob (
+ {
+   EFI_HOB_FIRMWARE_VOLUME  *Hob;
+ 
++  if ((Length == 0) || (Length > MAX_UINT64 - BaseAddress)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   Hob = CreateHob (EFI_HOB_TYPE_FV, sizeof (EFI_HOB_FIRMWARE_VOLUME));
+   ASSERT (Hob != NULL);
+   if (Hob == NULL) {
+@@ -605,6 +804,10 @@ BuildFv2Hob (
+ {
+   EFI_HOB_FIRMWARE_VOLUME2  *Hob;
+ 
++  if ((FvName == NULL) || (FileName == NULL) || (Length == 0) || (Length > MAX_UINT64 - BaseAddress)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   Hob = CreateHob (EFI_HOB_TYPE_FV2, sizeof (EFI_HOB_FIRMWARE_VOLUME2));
+   ASSERT (Hob != NULL);
+   if (Hob == NULL) {
+@@ -650,6 +853,11 @@ BuildFv3Hob (
+ {
+   EFI_HOB_FIRMWARE_VOLUME3  *Hob;
+ 
++  if ((ExtractedFv && ((FvName == NULL) || (FileName == NULL))) ||
++      (Length == 0) || (Length > MAX_UINT64 - BaseAddress)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   Hob = CreateHob (EFI_HOB_TYPE_FV3, sizeof (EFI_HOB_FIRMWARE_VOLUME3));
+   ASSERT (Hob != NULL);
+   if (Hob == NULL) {
+@@ -709,6 +917,10 @@ BuildCpuHob (
+ {
+   EFI_HOB_CPU  *Hob;
+ 
++  if ((SizeOfMemorySpace == 0) || (SizeOfMemorySpace > 64) || (SizeOfIoSpace > 64)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   Hob = CreateHob (EFI_HOB_TYPE_CPU, sizeof (EFI_HOB_CPU));
+   ASSERT (Hob != NULL);
+   if (Hob == NULL) {
+@@ -745,6 +957,10 @@ BuildStackHob (
+ {
+   EFI_HOB_MEMORY_ALLOCATION_STACK  *Hob;
+ 
++  if (!PrePiPageRange (BaseAddress, Length)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   ASSERT (
+     IS_ALIGNED (BaseAddress, EFI_PAGE_SIZE) &&
+     IS_ALIGNED (Length, EFI_PAGE_SIZE)
+@@ -782,7 +998,16 @@ UpdateStackHob (
+ {
+   EFI_PEI_HOB_POINTERS  Hob;
+ 
++  if ((Length == 0) || ((BaseAddress & EFI_PAGE_MASK) != 0) ||
++      ((Length & EFI_PAGE_MASK) != 0) || (Length > MAX_UINT64 - BaseAddress)) {
++    PrePiRecordError (EFI_INVALID_PARAMETER);
++    return;
++  }
+   Hob.Raw = GetHobList ();
++  if (Hob.Raw == NULL) {
++    PrePiRecordError (EFI_NOT_FOUND);
++    return;
++  }
+   while ((Hob.Raw = GetNextHob (EFI_HOB_TYPE_MEMORY_ALLOCATION, Hob.Raw)) != NULL) {
+     if (CompareGuid (&gEfiHobMemoryAllocStackGuid, &(Hob.MemoryAllocationStack->AllocDescriptor.Name))) {
+       //
+@@ -794,16 +1019,20 @@ UpdateStackHob (
+         Hob.MemoryAllocationStack->AllocDescriptor.MemoryLength,
+         EfiConventionalMemory
+         );
++      if (EFI_ERROR (PrePiGetErrorStatus ())) {
++        return;
++      }
+       //
+       // Update the BSP Stack Hob to reflect the new stack info.
+       //
+       Hob.MemoryAllocationStack->AllocDescriptor.MemoryBaseAddress = BaseAddress;
+       Hob.MemoryAllocationStack->AllocDescriptor.MemoryLength      = Length;
+-      break;
++      return;
+     }
+ 
+     Hob.Raw = GET_NEXT_HOB (Hob);
+   }
++  PrePiRecordError (EFI_NOT_FOUND);
+ }
+ 
+ /**
+@@ -829,6 +1058,10 @@ BuildMemoryAllocationHob (
+ {
+   EFI_HOB_MEMORY_ALLOCATION  *Hob;
+ 
++  if (!PrePiPageRange (BaseAddress, Length) || (MemoryType >= EfiMaxMemoryType)) {
++    PrePiInvalidParameter ();
++    return;
++  }
+   ASSERT (
+     IS_ALIGNED (BaseAddress, EFI_PAGE_SIZE) &&
+     IS_ALIGNED (Length, EFI_PAGE_SIZE)
+diff --git a/EmbeddedPkg/Library/PrePiLib/FwVol.c b/EmbeddedPkg/Library/PrePiLib/FwVol.c
+index 69c4931..66de743 100644
+--- a/EmbeddedPkg/Library/PrePiLib/FwVol.c
++++ b/EmbeddedPkg/Library/PrePiLib/FwVol.c
+@@ -929,7 +929,12 @@ FfsProcessFvFile (
+   // Collect FvImage Info.
+   //
+   Status = FfsGetVolumeInfo (FvImageHandle, &FvImageInfo);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  if ((FvImageInfo.FvSize == 0) || (FvImageInfo.FvSize > MAX_UINTN - EFI_PAGE_MASK)) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
+ 
+   //
+   // FvAlignment must be more than 8 bytes required by FvHeader structure.
+@@ -943,7 +948,7 @@ FfsProcessFvFile (
+   // Check FvImage
+   //
+   if ((UINTN)FvImageInfo.FvStart % FvAlignment != 0) {
+-    FvBuffer = AllocateAlignedPages (EFI_SIZE_TO_PAGES ((UINT32)FvImageInfo.FvSize), FvAlignment);
++    FvBuffer = AllocateAlignedPages (EFI_SIZE_TO_PAGES ((UINTN)FvImageInfo.FvSize), FvAlignment);
+     if (FvBuffer == NULL) {
+       return EFI_OUT_OF_RESOURCES;
+     }
+@@ -952,16 +957,24 @@ FfsProcessFvFile (
+     //
+     // Update FvImageInfo after reload FvImage to new aligned memory
+     //
+-    FfsGetVolumeInfo ((EFI_PEI_FV_HANDLE)FvBuffer, &FvImageInfo);
++    Status = FfsGetVolumeInfo ((EFI_PEI_FV_HANDLE)FvBuffer, &FvImageInfo);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
+   }
+ 
+   //
+   // Inform HOB consumer phase, i.e. DXE core, the existence of this FV
+   //
+-  BuildFvHob ((EFI_PHYSICAL_ADDRESS)(UINTN)FvImageInfo.FvStart, FvImageInfo.FvSize);
++  Status = PrePiBuildFvHob ((EFI_PHYSICAL_ADDRESS)(UINTN)FvImageInfo.FvStart, FvImageInfo.FvSize);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   Status = FfsGetVolumeInfo (ParentVolumeHandle, &ParentVolumeInfo);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   //
+   // Makes the encapsulated volume show up in DXE phase to skip processing of
+@@ -974,6 +987,9 @@ FfsProcessFvFile (
+     &(((EFI_FFS_FILE_HEADER *)FvFileHandle)->Name)
+     );
+ 
++  Status = PrePiGetErrorStatus ();
++  if (EFI_ERROR (Status)) return Status;
++
+   BuildFv3Hob (
+     (EFI_PHYSICAL_ADDRESS)(UINTN)FvImageInfo.FvStart,
+     FvImageInfo.FvSize,
+@@ -983,5 +999,5 @@ FfsProcessFvFile (
+     &(((EFI_FFS_FILE_HEADER *)FvFileHandle)->Name)
+     );
+ 
+-  return EFI_SUCCESS;
++  return PrePiGetErrorStatus ();
+ }
+diff --git a/EmbeddedPkg/Library/PrePiLib/PrePiLib.c b/EmbeddedPkg/Library/PrePiLib/PrePiLib.c
+index f50efc7..c536f82 100644
+--- a/EmbeddedPkg/Library/PrePiLib/PrePiLib.c
++++ b/EmbeddedPkg/Library/PrePiLib/PrePiLib.c
+@@ -66,20 +66,40 @@ LoadPeCoffImage (
+   RETURN_STATUS                 Status;
+   PE_COFF_LOADER_IMAGE_CONTEXT  ImageContext;
+   VOID                          *Buffer;
++  UINTN                         Pages;
+ 
++  if ((PeCoffImage == NULL) || (ImageAddress == NULL) ||
++      (ImageSize == NULL) || (EntryPoint == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  *ImageAddress = 0;
++  *ImageSize    = 0;
++  *EntryPoint   = 0;
+   ZeroMem (&ImageContext, sizeof (ImageContext));
+ 
+   ImageContext.Handle    = PeCoffImage;
+   ImageContext.ImageRead = PeCoffLoaderImageReadFromMemory;
+ 
+   Status = PeCoffLoaderGetImageInfo (&ImageContext);
+-  ASSERT_EFI_ERROR (Status);
++  if (RETURN_ERROR (Status)) {
++    return (EFI_STATUS)Status;
++  }
++
++  if ((ImageContext.ImageSize == 0) ||
++      (ImageContext.ImageSize > MAX_UINTN - EFI_PAGE_MASK)) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  Pages = EFI_SIZE_TO_PAGES ((UINTN)ImageContext.ImageSize);
+ 
+   //
+   // Allocate Memory for the image
+   //
+-  Buffer = AllocateCodePages (EFI_SIZE_TO_PAGES ((UINT32)ImageContext.ImageSize));
+-  ASSERT (Buffer != 0);
++  Buffer = AllocateCodePages (Pages);
++  if (Buffer == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
+ 
+   ImageContext.ImageAddress = (EFI_PHYSICAL_ADDRESS)(UINTN)Buffer;
+ 
+@@ -87,13 +107,25 @@ LoadPeCoffImage (
+   // Load the image to our new buffer
+   //
+   Status = PeCoffLoaderLoadImage (&ImageContext);
+-  ASSERT_EFI_ERROR (Status);
++  if (RETURN_ERROR (Status)) {
++    FreePages (Buffer, Pages);
++    return (EFI_STATUS)Status;
++  }
+ 
+   //
+   // Relocate the image in our new buffer
+   //
+   Status = PeCoffLoaderRelocateImage (&ImageContext);
+-  ASSERT_EFI_ERROR (Status);
++  if (RETURN_ERROR (Status)) {
++    FreePages (Buffer, Pages);
++    return (EFI_STATUS)Status;
++  }
++
++  if ((ImageContext.EntryPoint < ImageContext.ImageAddress) ||
++      (ImageContext.EntryPoint - ImageContext.ImageAddress >= ImageContext.ImageSize)) {
++    FreePages (Buffer, Pages);
++    return EFI_LOAD_ERROR;
++  }
+ 
+   *ImageAddress = ImageContext.ImageAddress;
+   *ImageSize    = ImageContext.ImageSize;
+@@ -130,6 +162,8 @@ LoadDxeCoreFromFfsFile (
+   VOID                  *TopOfStack;
+   VOID                  *Hob;
+   EFI_FV_FILE_INFO      FvFileInfo;
++  EFI_HOB_HANDOFF_INFO_TABLE *Handoff;
++  EFI_PHYSICAL_ADDRESS  PreviousEnd;
+ 
+   Status = FfsFindSectionDataWithHook (EFI_SECTION_PE32, NULL, FileHandle, &PeCoffImage, NULL);
+   if (EFI_ERROR (Status)) {
+@@ -138,15 +172,31 @@ LoadDxeCoreFromFfsFile (
+ 
+   Status = LoadPeCoffImage (PeCoffImage, &ImageAddress, &ImageSize, &EntryPoint);
+   // For NT32 Debug  Status = SecWinNtPeiLoadFile (PeCoffImage, &ImageAddress, &ImageSize, &EntryPoint);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   //
+   // Extract the DxeCore GUID file name.
+   //
+   Status = FfsGetFileInfo (FileHandle, &FvFileInfo);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Handoff = GetHobList ();
++  if (Handoff == NULL) {
++    return EFI_NOT_FOUND;
++  }
+ 
+-  BuildModuleHob (&FvFileInfo.FileName, (EFI_PHYSICAL_ADDRESS)(UINTN)ImageAddress, EFI_SIZE_TO_PAGES ((UINT32)ImageSize) * EFI_PAGE_SIZE, EntryPoint);
++  // BuildModuleHob has a void ABI; an unchanged end marker means allocation failed.
++  PreviousEnd = Handoff->EfiEndOfHobList;
++  Status = PrePiBuildModuleHob (&FvFileInfo.FileName, ImageAddress,
++                               EFI_SIZE_TO_PAGES ((UINTN)ImageSize) * EFI_PAGE_SIZE, EntryPoint);
++  if (EFI_ERROR (Status)) return Status;
++  if (PreviousEnd == Handoff->EfiEndOfHobList) {
++    return EFI_OUT_OF_RESOURCES;
++  }
+ 
+   DEBUG ((DEBUG_INFO | DEBUG_LOAD, "Loading DxeCore at 0x%10p EntryPoint=0x%10p\n", (VOID *)(UINTN)ImageAddress, (VOID *)(UINTN)EntryPoint));
+ 
+@@ -159,8 +209,14 @@ LoadDxeCoreFromFfsFile (
+     //
+     // Allocate 128KB for the Stack
+     //
++    if (StackSize > MAX_UINTN - EFI_PAGE_MASK) {
++      return EFI_BAD_BUFFER_SIZE;
++    }
++
+     BaseOfStack = AllocatePages (EFI_SIZE_TO_PAGES (StackSize));
+-    ASSERT (BaseOfStack != NULL);
++    if (BaseOfStack == NULL) {
++      return EFI_OUT_OF_RESOURCES;
++    }
+ 
+     //
+     // Compute the top of the stack we were allocated. Pre-allocate a UINTN
+@@ -172,7 +228,11 @@ LoadDxeCoreFromFfsFile (
+     //
+     // Update the contents of BSP stack HOB to reflect the real stack info passed to DxeCore.
+     //
+-    UpdateStackHob ((EFI_PHYSICAL_ADDRESS)(UINTN)BaseOfStack, StackSize);
++    Status = PrePiUpdateStackHob ((EFI_PHYSICAL_ADDRESS)(UINTN)BaseOfStack,
++                                  EFI_SIZE_TO_PAGES (StackSize) * EFI_PAGE_SIZE);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
+ 
+     SwitchStack (
+       (SWITCH_STACK_ENTRY_POINT)(UINTN)EntryPoint,
+diff --git a/EmbeddedPkg/Library/PrePiMemoryAllocationLib/MemoryAllocationLib.c b/EmbeddedPkg/Library/PrePiMemoryAllocationLib/MemoryAllocationLib.c
+index fe96cd1..09f06f0 100644
+--- a/EmbeddedPkg/Library/PrePiMemoryAllocationLib/MemoryAllocationLib.c
++++ b/EmbeddedPkg/Library/PrePiMemoryAllocationLib/MemoryAllocationLib.c
+@@ -28,7 +28,8 @@ InternalAllocatePages (
+ 
+   Hob.Raw = GetHobList ();
+ 
+-  if (Pages == 0) {
++  if ((Hob.Raw == NULL) || EFI_ERROR (PrePiValidateHobList ()) || (Pages == 0) ||
++      (Pages > MAX_UINTN / EFI_PAGE_SIZE)) {
+     return NULL;
+   }
+ 
+@@ -40,6 +41,10 @@ InternalAllocatePages (
+     case EfiRuntimeServicesCode:
+     case EfiRuntimeServicesData:
+     case EfiACPIMemoryNVS:
++      if (Pages > MAX_UINTN / EFI_PAGE_SIZE -
++          (EFI_SIZE_TO_PAGES (RUNTIME_PAGE_ALLOCATION_GRANULARITY) - 1)) {
++        return NULL;
++      }
+       PagesSize = ALIGN_VALUE (Pages, EFI_SIZE_TO_PAGES (RUNTIME_PAGE_ALLOCATION_GRANULARITY)) * EFI_PAGE_SIZE;
+       NewTop    = Hob.HandoffInformationTable->EfiFreeMemoryTop & ~(EFI_PHYSICAL_ADDRESS)(RUNTIME_PAGE_ALLOCATION_GRANULARITY - 1);
+       break;
+@@ -62,23 +67,27 @@ InternalAllocatePages (
+   //
+   // Verify that there is sufficient memory to satisfy the allocation
+   //
+-  if (NewTop < (Hob.HandoffInformationTable->EfiFreeMemoryBottom + sizeof (EFI_HOB_MEMORY_ALLOCATION))) {
++  if ((NewTop < Hob.HandoffInformationTable->EfiFreeMemoryBottom) ||
++      (NewTop - Hob.HandoffInformationTable->EfiFreeMemoryBottom < sizeof (EFI_HOB_MEMORY_ALLOCATION))) {
+     return NULL;
+   }
+ 
+   //
+   // Update the PHIT to reflect the memory usage
+   //
+-  Hob.HandoffInformationTable->EfiFreeMemoryTop = NewTop;
+-
+-  //
+-  // Create a memory allocation HOB.
+-  //
+-  BuildMemoryAllocationHob (
+-    Hob.HandoffInformationTable->EfiFreeMemoryTop,
+-    PagesSize,
+-    MemoryType
+-    );
++  {
++    EFI_HOB_MEMORY_ALLOCATION *Allocation;
++
++    Allocation = CreateHob (EFI_HOB_TYPE_MEMORY_ALLOCATION, sizeof (*Allocation));
++    if (Allocation == NULL) {
++      return NULL;
++    }
++    ZeroMem (&Allocation->AllocDescriptor, sizeof (Allocation->AllocDescriptor));
++    Allocation->AllocDescriptor.MemoryBaseAddress = NewTop;
++    Allocation->AllocDescriptor.MemoryLength = PagesSize;
++    Allocation->AllocDescriptor.MemoryType = MemoryType;
++    Hob.HandoffInformationTable->EfiFreeMemoryTop = NewTop;
++  }
+ 
+   return (VOID *)(UINTN)Hob.HandoffInformationTable->EfiFreeMemoryTop;
+ }
+@@ -178,7 +187,12 @@ AllocateAlignedPages (
+   //
+   // Alignment must be a power of two or zero.
+   //
+-  ASSERT ((Alignment & (Alignment - 1)) == 0);
++  if (((Alignment & (Alignment - 1)) != 0) ||
++      (Alignment > MAX_UINTN - EFI_PAGE_MASK) ||
++      (Pages > MAX_UINTN / EFI_PAGE_SIZE) ||
++      (EFI_SIZE_TO_PAGES (Alignment) > MAX_UINTN / EFI_PAGE_SIZE - Pages)) {
++    return NULL;
++  }
+ 
+   if (Pages == 0) {
+     return NULL;
+@@ -192,6 +206,9 @@ AllocateAlignedPages (
+   // We would rather waste some memory to save PEI code size.
+   //
+   Memory = (VOID *)(UINTN)AllocatePages (Pages + EFI_SIZE_TO_PAGES (Alignment));
++  if (Memory == NULL) {
++    return NULL;
++  }
+   if (Alignment == 0) {
+     AlignmentMask = Alignment;
+   } else {
+@@ -230,7 +247,12 @@ AllocateAlignedReservedPages (
+   //
+   // Alignment must be a power of two or zero.
+   //
+-  ASSERT ((Alignment & (Alignment - 1)) == 0);
++  if (((Alignment & (Alignment - 1)) != 0) ||
++      (Alignment > MAX_UINTN - EFI_PAGE_MASK) ||
++      (Pages > MAX_UINTN / EFI_PAGE_SIZE) ||
++      (EFI_SIZE_TO_PAGES (Alignment) > MAX_UINTN / EFI_PAGE_SIZE - Pages)) {
++    return NULL;
++  }
+ 
+   if (Pages == 0) {
+     return NULL;
+@@ -244,6 +266,9 @@ AllocateAlignedReservedPages (
+   // We would rather waste some memory to save PEI code size.
+   //
+   Memory = (VOID *)(UINTN)AllocateReservedPages (Pages + EFI_SIZE_TO_PAGES (Alignment));
++  if (Memory == NULL) {
++    return NULL;
++  }
+   if (Alignment == 0) {
+     AlignmentMask = Alignment;
+   } else {
+@@ -340,16 +365,16 @@ AllocatePool (
+   //
+   // Verify that there is sufficient memory to satisfy the allocation
+   //
+-  if (AllocationSize > 0x10000) {
++  if (AllocationSize > MAX_UINT16 - 7 - sizeof (EFI_HOB_MEMORY_POOL)) {
+     // Please call AllocatePages for big allocations
+-    return 0;
++    return NULL;
+   } else {
+     Hob = (EFI_HOB_MEMORY_POOL *)CreateHob (
+                                    EFI_HOB_TYPE_MEMORY_POOL,
+                                    (UINT16)(sizeof (EFI_HOB_MEMORY_POOL) +
+                                             AllocationSize)
+                                    );
+-    return (VOID *)(Hob + 1);
++    return Hob == NULL ? NULL : (VOID *)(Hob + 1);
+   }
+ }
+ 
+@@ -438,6 +463,17 @@ ReallocatePool (
+ {
+   VOID  *NewBuffer;
+ 
++  if (OldBuffer != NULL) {
++    EFI_HOB_HANDOFF_INFO_TABLE *H;
++    H = GetHobList ();
++    if (EFI_ERROR (PrePiValidateHobList ()) ||
++        ((UINTN)OldBuffer < H->EfiMemoryBottom) ||
++        ((UINTN)OldBuffer > H->EfiFreeMemoryBottom) ||
++        (OldSize > H->EfiFreeMemoryBottom - (UINTN)OldBuffer)) {
++      return NULL;
++    }
++  }
++
+   // Validate the OldBuffer is HobAllocated.
+   DEBUG_CODE_BEGIN ();
+   EFI_HOB_HANDOFF_INFO_TABLE  *HandOffHob;
+@@ -490,8 +526,10 @@ AllocateCopyPool (
+ {
+   VOID  *Memory;
+ 
+-  ASSERT (Buffer != NULL);
+-  ASSERT (AllocationSize <= (MAX_ADDRESS - (UINTN)Buffer + 1));
++  if ((Buffer == NULL) || ((AllocationSize != 0) &&
++      (AllocationSize - 1 > MAX_UINTN - (UINTN)Buffer))) {
++    return NULL;
++  }
+ 
+   Memory = AllocatePool (AllocationSize);
+   if (Memory != NULL) {
+diff --git a/MdePkg/Include/Library/ArmLib.h b/MdePkg/Include/Library/ArmLib.h
+index 1b998d8..d6840a3 100644
+--- a/MdePkg/Include/Library/ArmLib.h
++++ b/MdePkg/Include/Library/ArmLib.h
+@@ -35,6 +35,7 @@ typedef enum {
+ 
+   ARM_MEMORY_REGION_ATTRIBUTE_WRITE_THROUGH,
+   ARM_MEMORY_REGION_ATTRIBUTE_DEVICE,
++  ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED_XP,
+ } ARM_MEMORY_REGION_ATTRIBUTES;
+ 
+ typedef struct {
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+index 7d81c58..098c84b 100644
+--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+@@ -64,6 +64,7 @@ ArmMemoryAttributeToPageAttribute (
+       break;
+ 
+     case ARM_MEMORY_REGION_ATTRIBUTE_WRITE_BACK_XP:
++    case ARM_MEMORY_REGION_ATTRIBUTE_UNCACHED_UNBUFFERED_XP:
+     case ARM_MEMORY_REGION_ATTRIBUTE_DEVICE:
+       if (!TranslationRegimeIsDual ()) {
+         Permissions = TT_XN_MASK;

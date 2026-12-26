@@ -1,0 +1,528 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/ArmPkg/Drivers/CpuDxe/CpuDxe.c b/ArmPkg/Drivers/CpuDxe/CpuDxe.c
+index 664cf97..60e12fa 100644
+--- a/ArmPkg/Drivers/CpuDxe/CpuDxe.c
++++ b/ArmPkg/Drivers/CpuDxe/CpuDxe.c
+@@ -410,7 +410,10 @@ CpuDxeInitialize (
+   EFI_HANDLE  CpuHandle;
+ 
+   ArmDisableInterrupts ();
+-  InitializeExceptions ();
++  Status = InitializeExceptions ();
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   InitializeDma (&mCpu);
+ 
+diff --git a/ArmPkg/Drivers/CpuDxe/Exception.c b/ArmPkg/Drivers/CpuDxe/Exception.c
+index bd27f24..520cff0 100644
+--- a/ArmPkg/Drivers/CpuDxe/Exception.c
++++ b/ArmPkg/Drivers/CpuDxe/Exception.c
+@@ -16,8 +16,13 @@ InitializeExceptions (
+   VOID
+   )
+ {
++  EFI_STATUS  Status;
++
+   // initialize the CpuExceptionHandlerLib so we take over the exception vector table from the DXE Core
+-  InitializeCpuExceptionHandlers (NULL);
++  Status = InitializeCpuExceptionHandlers (NULL);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   //
+   // On a DEBUG build, unmask SErrors so they are delivered right away rather
+diff --git a/ArmPkg/Drivers/TimerDxe/TimerDxe.c b/ArmPkg/Drivers/TimerDxe/TimerDxe.c
+index b7f5ecc..4811bbe 100644
+--- a/ArmPkg/Drivers/TimerDxe/TimerDxe.c
++++ b/ArmPkg/Drivers/TimerDxe/TimerDxe.c
+@@ -7,6 +7,9 @@
+ 
+ **/
+ 
++#ifdef ARM_TIMER_HOST_TEST
++#include "TimerHostMock.h"
++#else
+ #include <PiDxe.h>
+ 
+ #include <Library/ArmLib.h>
+@@ -23,6 +26,7 @@
+ #include <Protocol/HardwareInterrupt.h>
+ 
+ #include "TimerDxe.h"
++#endif
+ 
+ // The notification function to call on every timer interrupt.
+ EFI_TIMER_NOTIFY  mTimerNotifyFunction     = (EFI_TIMER_NOTIFY)NULL;
+@@ -34,6 +38,9 @@ UINT64  mTimerPeriod = 0;
+ UINT64  mTimerTicks = 0;
+ // Number of elapsed period since the last Timer interrupt
+ UINT64  mElapsedPeriod = 1;
++STATIC UINT64   mTimerGeneration;
++STATIC BOOLEAN  mTimerExited;
++STATIC EFI_STATUS mTimerError = EFI_SUCCESS;
+ 
+ // Cached copy of the Hardware Interrupt protocol instance
+ EFI_HARDWARE_INTERRUPT_PROTOCOL  *gInterrupt = NULL;
+@@ -96,7 +103,15 @@ ExitBootServicesEvent (
+   IN VOID       *Context
+   )
+ {
++  EFI_TPL  OriginalTPL;
++
++  OriginalTPL = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  mTimerExited = TRUE;
++  mTimerGeneration++;
++  mTimerPeriod = 0;
++  mTimerTicks = 0;
+   ArmGenericTimerDisableTimer ();
++  gBS->RestoreTPL (OriginalTPL);
+ }
+ 
+ /**
+@@ -136,41 +151,53 @@ TimerDriverSetTimerPeriod (
+ {
+   UINT64   CounterValue;
+   UINT64   TimerTicks;
++  UINT64   Frequency;
++  UINT64   Whole;
++  UINT64   Fraction;
+   EFI_TPL  OriginalTPL;
+ 
+-  // Always disable the timer
+-  ArmGenericTimerDisableTimer ();
+-
++  TimerTicks = 0;
+   if (TimerPeriod != 0) {
+-    // mTimerTicks = TimerPeriod in 1ms unit x Frequency.10^-3
+-    //             = TimerPeriod.10^-4 x Frequency.10^-3
+-    //             = (TimerPeriod x Frequency) x 10^-7
+-    TimerTicks = TimerPeriod * ArmGenericTimerGetTimerFreq () / 10000000U;
++    Frequency = ArmGenericTimerGetTimerFreq ();
++    // CNTFRQ is architecturally 32 bits; reject a broken library result.
++    if ((Frequency == 0) || (Frequency > 0xFFFFFFFFULL)) {
++      return EFI_DEVICE_ERROR;
++    }
+ 
+-    // Raise TPL to update the mTimerTicks and mTimerPeriod to ensure these values
+-    // are coherent in the interrupt handler
+-    OriginalTPL = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++    Whole = TimerPeriod / 10000000U;
++    if (Whole > MAX_UINT64 / Frequency) {
++      return EFI_INVALID_PARAMETER;
++    }
+ 
+-    mTimerTicks    = TimerTicks;
+-    mTimerPeriod   = TimerPeriod;
+-    mElapsedPeriod = 1;
++    Fraction = (TimerPeriod % 10000000U) * Frequency;
++    TimerTicks = Whole * Frequency;
++    Fraction = Fraction / 10000000U + ((Fraction % 10000000U) != 0);
++    if (TimerTicks > (MAX_UINT64 >> 1) - Fraction) {
++      return EFI_INVALID_PARAMETER;
++    }
++
++    TimerTicks += Fraction;
++  }
+ 
++  OriginalTPL = gBS->RaiseTPL (TPL_HIGH_LEVEL);
++  if (mTimerExited && (TimerPeriod != 0)) {
+     gBS->RestoreTPL (OriginalTPL);
++    return EFI_UNSUPPORTED;
++  }
+ 
+-    // Get value of the current timer
++  ArmGenericTimerDisableTimer ();
++  mTimerGeneration++;
++  mTimerTicks    = TimerTicks;
++  mTimerPeriod   = TimerPeriod;
++  mElapsedPeriod = 1;
++  mTimerError    = EFI_SUCCESS;
++  if (TimerPeriod != 0) {
+     CounterValue = ArmGenericTimerGetSystemCount ();
+-    // Set the interrupt in Current Time + mTimerTick
+-    ArmGenericTimerSetCompareVal (CounterValue + mTimerTicks);
+-
+-    // Enable the timer
++    ArmGenericTimerSetCompareVal (CounterValue + TimerTicks);
+     ArmGenericTimerEnableTimer ();
+-  } else {
+-    // Save the new timer period
+-    mTimerPeriod = TimerPeriod;
+-    // Reset the elapsed period
+-    mElapsedPeriod = 1;
+   }
+ 
++  gBS->RestoreTPL (OriginalTPL);
+   return EFI_SUCCESS;
+ }
+ 
+@@ -201,7 +228,7 @@ TimerDriverGetTimerPeriod (
+   }
+ 
+   *TimerPeriod = mTimerPeriod;
+-  return EFI_SUCCESS;
++  return mTimerError;
+ }
+ 
+ /**
+@@ -292,6 +319,10 @@ TimerInterruptHandler (
+   EFI_TPL  OriginalTPL;
+   UINT64   CurrentValue;
+   UINT64   CompareValue;
++  UINT64   Generation;
++  UINT64   Late;
++  UINT64   Advance;
++  EFI_STATUS Status;
+ 
+   //
+   // DXE core uses this callback for the EFI timer tick. The DXE core uses locks
+@@ -302,14 +333,39 @@ TimerInterruptHandler (
+ 
+   // Signal end of interrupt early to help avoid losing subsequent ticks
+   // from long duration handlers
+-  gInterrupt->EndOfInterrupt (gInterrupt, Source);
++  Status = gInterrupt->EndOfInterrupt (gInterrupt, Source);
++  if (EFI_ERROR (Status)) {
++    ArmGenericTimerDisableTimer ();
++    mTimerPeriod = 0;
++    mTimerTicks = 0;
++    mTimerError = Status;
++    gBS->RestoreTPL (OriginalTPL);
++    return;
++  }
+ 
+   // Check if the timer interrupt is active
+-  if ((ArmGenericTimerGetTimerCtrlReg ()) & ARM_ARCH_TIMER_ISTATUS) {
++  if (!mTimerExited && (mTimerPeriod != 0) && (mTimerTicks != 0) &&
++      ((ArmGenericTimerGetTimerCtrlReg ()) & ARM_ARCH_TIMER_ISTATUS)) {
++    Generation = mTimerGeneration;
++    if (mElapsedPeriod > MAX_UINT64 / mTimerPeriod) {
++      ArmGenericTimerDisableTimer ();
++      mTimerPeriod = 0;
++      mTimerTicks = 0;
++      mTimerError = EFI_DEVICE_ERROR;
++      gBS->RestoreTPL (OriginalTPL);
++      return;
++    }
++
+     if (mTimerNotifyFunction != 0) {
+       mTimerNotifyFunction (mTimerPeriod * mElapsedPeriod);
+     }
+ 
++    // A callback may cancel, replace the period, or exit boot services.
++    if ((Generation != mTimerGeneration) || mTimerExited) {
++      gBS->RestoreTPL (OriginalTPL);
++      return;
++    }
++
+     //
+     // Reload the Timer
+     //
+@@ -322,11 +378,30 @@ TimerInterruptHandler (
+     // This loop is needed in case we missed interrupts (eg: case when the interrupt handling
+     // has taken longer than mTickPeriod).
+     // Note: Physical Counter is counting up
+-    mElapsedPeriod = 0;
+-    do {
+-      CompareValue += mTimerTicks;
+-      mElapsedPeriod++;
+-    } while (CompareValue < CurrentValue);
++    // Modular ordering is unambiguous only within half the counter range.
++    // Constant-time catch-up prevents an interrupt storm from consuming the CPU.
++    Late = CurrentValue - CompareValue;
++    if (Late > (MAX_UINT64 >> 1)) {
++      ArmGenericTimerDisableTimer ();
++      mTimerPeriod = 0;
++      mTimerTicks = 0;
++      mTimerError = EFI_DEVICE_ERROR;
++      gBS->RestoreTPL (OriginalTPL);
++      return;
++    }
++
++    mElapsedPeriod = Late / mTimerTicks + 1;
++    if (mElapsedPeriod > MAX_UINT64 / mTimerTicks) {
++      ArmGenericTimerDisableTimer ();
++      mTimerPeriod = 0;
++      mTimerTicks = 0;
++      mTimerError = EFI_DEVICE_ERROR;
++      gBS->RestoreTPL (OriginalTPL);
++      return;
++    }
++
++    Advance = mElapsedPeriod * mTimerTicks;
++    CompareValue += Advance;
+ 
+     // Set next compare value
+     ArmGenericTimerSetCompareVal (CompareValue);
+@@ -364,15 +439,22 @@ TimerInitialize (
+   UINT32      TimerVirtIntrNum;
+   UINT32      TimerSecIntrNum;
+   UINT32      TimerIntrNum;
++  UINT32      Registered[4];
++  UINTN       RegisteredCount;
++  EFI_STATUS  CleanupStatus;
++
++  RegisteredCount = 0;
+ 
+   if (ArmIsArchTimerImplemented () == 0) {
+     DEBUG ((DEBUG_ERROR, "ARM Architectural Timer is not available in the CPU, hence can't use this Driver \n"));
+-    ASSERT (0);
++    return EFI_UNSUPPORTED;
+   }
+ 
+   // Find the interrupt controller protocol.  ASSERT if not found.
+   Status = gBS->LocateProtocol (&gHardwareInterruptProtocolGuid, NULL, (VOID **)&gInterrupt);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
+ 
+   // Disable the timer
+   TimerCtrlReg  = ArmGenericTimerGetTimerCtrlReg ();
+@@ -380,7 +462,9 @@ TimerInitialize (
+   TimerCtrlReg &= ~ARM_ARCH_TIMER_ENABLE;
+   ArmGenericTimerSetTimerCtrlReg (TimerCtrlReg);
+   Status = TimerDriverSetTimerPeriod (&gTimer, 0);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
+ 
+   if (ArmHasGicV5SystemRegisters ()) {
+     TimerSecIntrNum  = GICV5_ARCH_TIMER_SEC_INTID;
+@@ -399,7 +483,11 @@ TimerInitialize (
+   // CPU dynamically, we just install interrupt handler for both sec and non-sec
+   // timer PPI
+   Status = gInterrupt->RegisterInterruptSource (gInterrupt, TimerVirtIntrNum, TimerInterruptHandler);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
++
++  Registered[RegisteredCount++] = TimerVirtIntrNum;
+ 
+   //
+   // The hypervisor timer interrupt may be omitted by implementations that
+@@ -407,18 +495,38 @@ TimerInitialize (
+   //
+   if (TimerHypIntrNum != 0) {
+     Status = gInterrupt->RegisterInterruptSource (gInterrupt, TimerHypIntrNum, TimerInterruptHandler);
+-    ASSERT_EFI_ERROR (Status);
++    if (EFI_ERROR (Status)) {
++      goto Failure;
++    }
++
++    Registered[RegisteredCount++] = TimerHypIntrNum;
+   }
+ 
+   Status = gInterrupt->RegisterInterruptSource (gInterrupt, TimerSecIntrNum, TimerInterruptHandler);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
++
++  Registered[RegisteredCount++] = TimerSecIntrNum;
+ 
+   Status = gInterrupt->RegisterInterruptSource (gInterrupt, TimerIntrNum, TimerInterruptHandler);
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
++
++  Registered[RegisteredCount++] = TimerIntrNum;
++
++  // Create the shutdown hook before publishing a usable protocol.
++  Status = gBS->CreateEvent (EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, ExitBootServicesEvent, NULL, &EfiExitBootServicesEvent);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
+ 
+   // Set up default timer
+   Status = TimerDriverSetTimerPeriod (&gTimer, FixedPcdGet32 (PcdTimerPeriod)); // TIMER_DEFAULT_PERIOD
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
+ 
+   Handle = NULL;
+   // Install the Timer Architectural Protocol onto a new handle
+@@ -428,15 +536,37 @@ TimerInitialize (
+                   &gTimer,
+                   NULL
+                   );
+-  ASSERT_EFI_ERROR (Status);
++  if (EFI_ERROR (Status)) {
++    goto Failure;
++  }
+ 
+-  // Everything is ready, unmask and enable timer interrupts
+-  TimerCtrlReg = ARM_ARCH_TIMER_ENABLE;
+-  ArmGenericTimerSetTimerCtrlReg (TimerCtrlReg);
++  // A zero default period must remain disabled.
++  if (mTimerPeriod != 0) {
++    ArmGenericTimerSetTimerCtrlReg (ARM_ARCH_TIMER_ENABLE);
++  }
+ 
+-  // Register for an ExitBootServicesEvent
+-  Status = gBS->CreateEvent (EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_NOTIFY, ExitBootServicesEvent, NULL, &EfiExitBootServicesEvent);
+-  ASSERT_EFI_ERROR (Status);
++  return EFI_SUCCESS;
++
++Failure:
++  ArmGenericTimerDisableTimer ();
++  mTimerPeriod = 0;
++  mTimerTicks = 0;
++  mTimerError = Status;
++  if (EfiExitBootServicesEvent != NULL) {
++    CleanupStatus = gBS->CloseEvent (EfiExitBootServicesEvent);
++    if (EFI_ERROR (CleanupStatus)) {
++      DEBUG ((DEBUG_ERROR, "Timer event cleanup failed: %r\n", CleanupStatus));
++    }
++
++    EfiExitBootServicesEvent = NULL;
++  }
++
++  while (RegisteredCount != 0) {
++    CleanupStatus = gInterrupt->RegisterInterruptSource (gInterrupt, Registered[--RegisteredCount], NULL);
++    if (EFI_ERROR (CleanupStatus)) {
++      DEBUG ((DEBUG_ERROR, "Timer IRQ cleanup failed: %r\n", CleanupStatus));
++    }
++  }
+ 
+   return Status;
+ }
+diff --git a/ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.c b/ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.c
+index feb3fb5..6611e7c 100644
+--- a/ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.c
++++ b/ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.c
+@@ -7,6 +7,9 @@
+ 
+ **/
+ 
++#ifdef ARM_TIMER_HOST_TEST
++#include "TimerHostMock.h"
++#else
+ #include <Base.h>
+ #include <Library/ArmLib.h>
+ #include <Library/BaseLib.h>
+@@ -14,6 +17,21 @@
+ #include <Library/DebugLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/ArmGenericTimerCounterLib.h>
++#endif
++
++// TimerLib has no error return: returning from a failed delay would lie to callers.
++STATIC
++VOID
++TimerFailStop (
++  VOID
++  )
++{
++  DEBUG ((DEBUG_ERROR, "Architectural counter failure\n"));
++  CpuDeadLoop ();
++  for (;;) {
++    CpuPause ();
++  }
++}
+ 
+ /** Get the timer frequency.
+ 
+@@ -31,7 +49,9 @@ GetPlatformTimerFreq (
+ 
+   TimerFreq = ArmGenericTimerGetTimerFreq ();
+ 
+-  ASSERT (TimerFreq != 0);
++  if (TimerFreq == 0) {
++    TimerFailStop ();
++  }
+ 
+   return TimerFreq;
+ }
+@@ -61,24 +81,32 @@ MulDivWithRounding (
+ {
+   UINT64  Result;
+   UINT64  Remainder;
++  UINT64  Fraction;
++  UINT64  Quotient;
+ 
+-  ASSERT (Div != 0);
+-
+-  Result = MultU64x64 (
+-             DivU64x64Remainder (MultA, Div, &Remainder),
+-             MultB
+-             );
+-  Result += DivU64x64Remainder (
+-              MultU64x64 (
+-                Remainder,
+-                MultB
+-                ),
+-              Div,
+-              &Remainder
+-              );
++  if (Div == 0) {
++    TimerFailStop ();
++  }
++
++  Quotient = DivU64x64Remainder (MultA, Div, &Remainder);
++  if ((MultB != 0) &&
++      ((Quotient > MAX_UINT64 / MultB) || (Remainder > MAX_UINT64 / MultB))) {
++    TimerFailStop ();
++  }
+ 
++  Result   = MultU64x64 (Quotient, MultB);
++  Fraction = DivU64x64Remainder (MultU64x64 (Remainder, MultB), Div, &Remainder);
++  if ((Fraction > MAX_UINTN) || (Result > MAX_UINTN - Fraction)) {
++    TimerFailStop ();
++  }
++
++  Result += Fraction;
+   if (RoundUp && (Remainder != 0)) {
+-    Result += 1;
++    if (Result == MAX_UINTN) {
++      TimerFailStop ();
++    }
++
++    Result++;
+   }
+ 
+   return (UINTN)Result;
+@@ -102,6 +130,7 @@ NanoSecondDelay (
+   UINT64  SystemCounterVal;
+   UINT64  PreviousSystemCounterVal;
+   UINT64  DeltaCounterVal;
++  UINTN   StalledReads;
+ 
+   //
+   //           Time
+@@ -113,12 +142,28 @@ NanoSecondDelay (
+   // Read System Counter value
+   PreviousSystemCounterVal = ArmGenericTimerGetSystemCount ();
+ 
++  StalledReads = 0;
++  // A read budget is independent of the counter whose progress is in question.
++  // It is not a wall-clock timeout and must be validated for each platform.
+   // Wait until delay count expires.
+   while (TimerTicks64 > 0) {
+     SystemCounterVal = ArmGenericTimerGetSystemCount ();
+     // Get how much we advanced this tick. Wrap around still has delta correct
+     DeltaCounterVal = (SystemCounterVal - PreviousSystemCounterVal)
+                       & (MAX_UINT64 >> 8); // Account for a lesser (minimum) size
++    if (DeltaCounterVal > (MAX_UINT64 >> 9)) {
++      // A backwards/discontinuous sample is not evidence of elapsed time.
++      TimerFailStop ();
++    }
++
++    if (DeltaCounterVal == 0) {
++      if (++StalledReads >= 1000000U) {
++        TimerFailStop ();
++      }
++    } else {
++      StalledReads = 0;
++    }
++
+     // Never wrap back around below zero by choosing the min and thus stop at 0
+     TimerTicks64            -= MIN (TimerTicks64, DeltaCounterVal);
+     PreviousSystemCounterVal = SystemCounterVal;
