@@ -1,5 +1,7 @@
 # TB376FC UEFI Firmware for UniXNU (`uefi-tb376fc`)
 
+English | [中文](README.zh-CN.md)
+
 Standalone open-source EDK2 / Project Mu UEFI firmware platform package,
 `Mu_Basecore` hardening patches, and deterministic two-pass build toolchain for
 booting **UniXNU** (iPadOS 27.0.1 / build `24A446`, `arm64e`) on the **Lenovo
@@ -10,10 +12,12 @@ verification scripts only**. It ships zero Qualcomm, Lenovo, or Apple
 proprietary binaries and pairs directly with
 [**`UniXNU-tb376fc`**](https://github.com/KremeCN/UniXNU-tb376fc).
 
-> **Warning:** Experimental firmware intended exclusively for RAM-only booting
-> (`fastboot boot`) on the Lenovo Xiaoxin Pad Pro 13 (`TB376FC` / `SM8735P`). Do
-> **not** flash the resulting monolithic `boot.img` to Android `boot_a`/`boot_b`
-> partitions, and back up your device before testing.
+> [!WARNING]
+> **Experimental Firmware — Do Not Flash Boot Partitions**
+> Intended exclusively for RAM-only booting (`fastboot boot`) on the Lenovo
+> Xiaoxin Pad Pro 13 (`TB376FC` / `SM8735P`). Do **not** flash the resulting
+> monolithic `boot.img` to Android `boot_a`/`boot_b` partitions, and back up
+> your device before testing.
 
 ## Architecture & Key Capabilities
 
